@@ -1,0 +1,10 @@
+[package]
+name = "dirgon_physics"
+description = "Dirgon Engine physics: collision world, queries, character controller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+log.workspace = true

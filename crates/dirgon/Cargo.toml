@@ -1,0 +1,17 @@
+[package]
+name = "dirgon"
+description = "Dirgon Engine facade crate: app runner, scene/components, animation, debug tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dirgon_core.workspace = true
+dirgon_render.workspace = true
+dirgon_assets.workspace = true
+dirgon_physics.workspace = true
+dirgon_audio.workspace = true
+winit.workspace = true
+glam.workspace = true
+log.workspace = true
+anyhow.workspace = true

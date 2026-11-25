@@ -1,0 +1,477 @@
+//! GPU resource stores: textures, meshes, materials and models.
+
+use dirgon_assets::{Aabb, AlphaMode, MaterialData, ModelData, PrimitiveData, TexKind, TextureData};
+use glam::Mat4;
+use wgpu::util::DeviceExt;
+
+use crate::types::{MaterialUniform, SkinVertex, Vertex};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TextureId(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MeshId(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MaterialId(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ModelId(pub u32);
+
+pub struct GpuTexture {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    pub bytes: usize,
+}
+
+pub struct GpuMesh {
+    pub vertices: wgpu::Buffer,
+    pub skin: Option<wgpu::Buffer>,
+    pub indices: wgpu::Buffer,
+    pub index_count: u32,
+    pub bounds: Aabb,
+    /// (first index, index count, model-space error) per LOD; [0] is the full mesh.
+    pub lods: Vec<(u32, u32, f32)>,
+}
+
+pub struct GpuMaterial {
+    pub bind_group: wgpu::BindGroup,
+    pub alpha: AlphaMode,
+    pub double_sided: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelPart {
+    pub mesh: MeshId,
+    pub material: MaterialId,
+    /// Model-space transform of the part (identity for skinned parts).
+    pub local: Mat4,
+    /// Bounds in part space.
+    pub bounds: Aabb,
+    pub skinned: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct GpuModel {
+    pub name: String,
+    pub parts: Vec<ModelPart>,
+    pub bounds: Aabb,
+    pub skinned: bool,
+}
+
+/// Material description that references already-uploaded textures.
+#[derive(Clone, Debug)]
+pub struct MaterialDesc {
+    pub base_color: [f32; 4],
+    pub base_color_tex: Option<TextureId>,
+    pub metallic: f32,
+    pub roughness: f32,
+    pub metallic_roughness_tex: Option<TextureId>,
+    pub normal_tex: Option<TextureId>,
+    pub normal_scale: f32,
+    pub occlusion_tex: Option<TextureId>,
+    pub occlusion_strength: f32,
+    pub emissive: [f32; 3],
+    pub emissive_tex: Option<TextureId>,
+    pub alpha_mode: AlphaMode,
+    pub double_sided: bool,
+    pub uv_scale: [f32; 2],
+    pub uv_offset: [f32; 2],
+}
+
+impl Default for MaterialDesc {
+    fn default() -> Self {
+        Self {
+            base_color: [1.0; 4],
+            base_color_tex: None,
+            metallic: 0.0,
+            roughness: 0.8,
+            metallic_roughness_tex: None,
+            normal_tex: None,
+            normal_scale: 1.0,
+            occlusion_tex: None,
+            occlusion_strength: 1.0,
+            emissive: [0.0; 3],
+            emissive_tex: None,
+            alpha_mode: AlphaMode::Opaque,
+            double_sided: false,
+            uv_scale: [1.0; 2],
+            uv_offset: [0.0; 2],
+        }
+    }
+}
+
+pub struct Resources {
+    pub textures: Vec<GpuTexture>,
+    pub meshes: Vec<GpuMesh>,
+    pub materials: Vec<GpuMaterial>,
+    pub models: Vec<GpuModel>,
+    /// Description of every material (same index as `materials`), for variants.
+    pub descs: Vec<MaterialDesc>,
+    pub material_layout: wgpu::BindGroupLayout,
+    pub material_sampler: wgpu::Sampler,
+    pub white_srgb: TextureId,
+    pub white_linear: TextureId,
+    pub flat_normal: TextureId,
+    pub default_material: MaterialId,
+    pub texture_bytes: usize,
+    pub geometry_bytes: usize,
+    /// Freed slots, reused by the next upload (streaming).
+    pub free_meshes: Vec<u32>,
+    pub free_models: Vec<u32>,
+    /// Larger textures drop their top mip levels on upload (VRAM budget).
+    pub max_texture_size: u32,
+    /// Bytes written through the queue since the last flush (staging memory in flight).
+    pending_upload: usize,
+}
+
+pub fn material_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let tex = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("material"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            tex(1),
+            tex(2),
+            tex(3),
+            tex(4),
+            tex(5),
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
+
+impl Resources {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let material_layout = material_layout(device);
+        let material_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("material sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 16,
+            ..Default::default()
+        });
+        let mut r = Self {
+            textures: Vec::new(),
+            meshes: Vec::new(),
+            materials: Vec::new(),
+            models: Vec::new(),
+            descs: Vec::new(),
+            material_layout,
+            material_sampler,
+            white_srgb: TextureId(0),
+            white_linear: TextureId(0),
+            flat_normal: TextureId(0),
+            default_material: MaterialId(0),
+            texture_bytes: 0,
+            geometry_bytes: 0,
+            free_meshes: Vec::new(),
+            free_models: Vec::new(),
+            max_texture_size: 2048,
+            pending_upload: 0,
+        };
+        r.white_srgb = r.upload_texture(device, queue, &TextureData::solid("white", [255; 4], TexKind::Srgb));
+        r.white_linear = r.upload_texture(device, queue, &TextureData::solid("white_lin", [255; 4], TexKind::Linear));
+        r.flat_normal = r.upload_texture(device, queue, &TextureData::solid("flat_normal", [128, 128, 255, 255], TexKind::Normal));
+        r.default_material = r.create_material(device, &MaterialDesc { base_color: [0.7, 0.7, 0.7, 1.0], ..Default::default() });
+        r
+    }
+
+    pub fn upload_texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &TextureData) -> TextureId {
+        let format = match data.kind {
+            TexKind::Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+            TexKind::Linear | TexKind::Normal => wgpu::TextureFormat::Rgba8Unorm,
+        };
+        // Skip mips above the size budget (only when the chain has them).
+        let mut skip = 0usize;
+        let (mut w0, mut h0) = (data.width, data.height);
+        while w0.max(h0) > self.max_texture_size && skip + 1 < data.mips.len() {
+            w0 = (w0 / 2).max(1);
+            h0 = (h0 / 2).max(1);
+            skip += 1;
+        }
+        let size = wgpu::Extent3d { width: w0, height: h0, depth_or_array_layers: 1 };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(&data.name),
+            size,
+            mip_level_count: (data.mips.len() - skip) as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let (mut w, mut h) = (w0, h0);
+        for (level, mip) in data.mips.iter().skip(skip).enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: level as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                mip,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bytes = data.mips.iter().skip(skip).map(|m| m.len()).sum::<usize>();
+        self.texture_bytes += bytes;
+        // Big batches of uploads keep all their staging copies alive until the next submit;
+        // flush regularly so loading gigabytes of textures never exhausts host-visible memory.
+        self.pending_upload += bytes;
+        if self.pending_upload > 192 << 20 {
+            self.pending_upload = 0;
+            queue.submit(std::iter::empty());
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        self.textures.push(GpuTexture { texture, view, bytes });
+        TextureId(self.textures.len() as u32 - 1)
+    }
+
+    pub fn upload_mesh(&mut self, device: &wgpu::Device, prim: &PrimitiveData) -> MeshId {
+        let verts: Vec<Vertex> = (0..prim.positions.len())
+            .map(|i| Vertex {
+                position: prim.positions[i],
+                normal: prim.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
+                uv: prim.uvs.get(i).copied().unwrap_or([0.0; 2]),
+            })
+            .collect();
+        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("vertices"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let skin = prim.is_skinned().then(|| {
+            let sk: Vec<SkinVertex> =
+                prim.joints.iter().zip(&prim.weights).map(|(j, w)| SkinVertex { joints: *j, weights: *w }).collect();
+            self.geometry_bytes += sk.len() * std::mem::size_of::<SkinVertex>();
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("skin"),
+                contents: bytemuck::cast_slice(&sk),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
+        let mut all = prim.indices.clone();
+        let mut lods = vec![(0u32, prim.indices.len() as u32, 0.0f32)];
+        for l in &prim.lods {
+            lods.push((all.len() as u32, l.indices.len() as u32, l.error));
+            all.extend_from_slice(&l.indices);
+        }
+        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("indices"),
+            contents: bytemuck::cast_slice(&all),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        self.geometry_bytes += verts.len() * std::mem::size_of::<Vertex>() + all.len() * 4;
+        let mesh = GpuMesh { vertices, skin, indices, index_count: prim.indices.len() as u32, bounds: prim.aabb(), lods };
+        if let Some(i) = self.free_meshes.pop() {
+            self.meshes[i as usize] = mesh;
+            return MeshId(i);
+        }
+        self.meshes.push(mesh);
+        MeshId(self.meshes.len() as u32 - 1)
+    }
+
+    /// Release a mesh's GPU buffers; the slot is reused by a later upload.
+    pub fn free_mesh(&mut self, id: MeshId) {
+        let Some(m) = self.meshes.get_mut(id.0 as usize) else { return };
+        if m.index_count == 0 && m.lods.is_empty() {
+            return; // already freed
+        }
+        self.geometry_bytes = self.geometry_bytes.saturating_sub((m.vertices.size() + m.indices.size() + m.skin.as_ref().map(|b| b.size()).unwrap_or(0)) as usize);
+        m.vertices.destroy();
+        m.indices.destroy();
+        if let Some(sk) = &m.skin {
+            sk.destroy();
+        }
+        m.index_count = 0;
+        m.lods.clear();
+        self.free_meshes.push(id.0);
+    }
+
+    /// Forget a model (its parts); the slot is reused by a later `add_model`.
+    pub fn free_model(&mut self, id: ModelId) {
+        if let Some(m) = self.models.get_mut(id.0 as usize) {
+            if m.parts.is_empty() {
+                return;
+            }
+            m.parts.clear();
+            m.bounds = Aabb::EMPTY;
+            self.free_models.push(id.0);
+        }
+    }
+
+    pub fn create_material(&mut self, device: &wgpu::Device, d: &MaterialDesc) -> MaterialId {
+        let (mode, cutoff) = match d.alpha_mode {
+            AlphaMode::Opaque => (0u32, 0.5),
+            AlphaMode::Mask(c) => (1, c),
+            AlphaMode::Blend => (2, 0.0),
+        };
+        let u = MaterialUniform {
+            base_color: d.base_color,
+            emissive: [d.emissive[0], d.emissive[1], d.emissive[2], d.normal_scale],
+            params: [d.metallic, d.roughness, d.occlusion_strength, cutoff],
+            uv_transform: [d.uv_scale[0], d.uv_scale[1], d.uv_offset[0], d.uv_offset[1]],
+            flags: [mode, d.double_sided as u32, 0, 0],
+        };
+        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("material"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let view = |t: Option<TextureId>, fallback: TextureId| &self.textures[t.unwrap_or(fallback).0 as usize].view;
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material"),
+            layout: &self.material_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view(d.base_color_tex, self.white_srgb)) },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(view(d.metallic_roughness_tex, self.white_linear)),
+                },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(view(d.normal_tex, self.flat_normal)) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view(d.occlusion_tex, self.white_linear)) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(view(d.emissive_tex, self.white_srgb)) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.material_sampler) },
+            ],
+        });
+        self.materials.push(GpuMaterial { bind_group, alpha: d.alpha_mode, double_sided: d.double_sided });
+        self.descs.push(d.clone());
+        MaterialId(self.materials.len() as u32 - 1)
+    }
+
+    pub fn add_model(&mut self, model: GpuModel) -> ModelId {
+        if let Some(i) = self.free_models.pop() {
+            self.models[i as usize] = model;
+            return ModelId(i);
+        }
+        self.models.push(model);
+        ModelId(self.models.len() as u32 - 1)
+    }
+
+    /// Uploads every texture, material and primitive of a glTF model and flattens its node tree.
+    pub fn upload_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &ModelData) -> ModelId {
+        let tex_ids: Vec<TextureId> = data.textures.iter().map(|t| self.upload_texture(device, queue, t)).collect();
+        let mat_ids: Vec<MaterialId> = data
+            .materials
+            .iter()
+            .map(|m| {
+                let desc = material_desc_from_data(m, &tex_ids);
+                self.create_material(device, &desc)
+            })
+            .collect();
+        let mesh_ids: Vec<Vec<(MeshId, Option<usize>, bool)>> = data
+            .meshes
+            .iter()
+            .map(|m| m.primitives.iter().map(|p| (self.upload_mesh(device, p), p.material, p.is_skinned())).collect())
+            .collect();
+        let globals = data.node_globals();
+        let mut parts = Vec::new();
+        let mut bounds = Aabb::EMPTY;
+        let mut any_skinned = false;
+        for (ni, node) in data.nodes.iter().enumerate() {
+            let Some(mi) = node.mesh else { continue };
+            for &(mesh, mat, skinned) in &mesh_ids[mi] {
+                let skinned = skinned && node.skin.is_some();
+                any_skinned |= skinned;
+                let local = if skinned { Mat4::IDENTITY } else { globals[ni] };
+                let mut b = self.meshes[mesh.0 as usize].bounds;
+                if skinned {
+                    // Animated vertices leave the bind-pose box; pad generously.
+                    let pad = b.size().max_element() * 0.25;
+                    b.min -= glam::Vec3::splat(pad);
+                    b.max += glam::Vec3::splat(pad);
+                }
+                bounds = bounds.union(&b.transformed(&local));
+                parts.push(ModelPart {
+                    mesh,
+                    material: mat.map(|m| mat_ids[m]).unwrap_or(self.default_material),
+                    local,
+                    bounds: b,
+                    skinned,
+                });
+            }
+        }
+        self.add_model(GpuModel { name: data.name.clone(), parts, bounds, skinned: any_skinned })
+    }
+}
+
+/// One root node of a modular kit: its parts can be re-composed into new models.
+#[derive(Clone, Debug)]
+pub struct KitPiece {
+    pub name: String,
+    /// Node transform inside the kit file (artist layout).
+    pub transform: Mat4,
+    pub parts: Vec<(MeshId, MaterialId)>,
+    pub bounds: Aabb,
+}
+
+impl Resources {
+    /// Uploads a kit file once (shared textures/materials) and returns each root node as a piece.
+    pub fn upload_kit(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &ModelData) -> (Vec<KitPiece>, Vec<(String, MaterialId)>) {
+        let tex_ids: Vec<TextureId> = data.textures.iter().map(|t| self.upload_texture(device, queue, t)).collect();
+        let mat_ids: Vec<MaterialId> =
+            data.materials.iter().map(|m| self.create_material(device, &material_desc_from_data(m, &tex_ids))).collect();
+        let globals = data.node_globals();
+        let mut out = Vec::new();
+        for (ni, node) in data.nodes.iter().enumerate() {
+            let Some(mi) = node.mesh else { continue };
+            let mut parts = Vec::new();
+            let mut bounds = Aabb::EMPTY;
+            for p in &data.meshes[mi].primitives {
+                let mesh = self.upload_mesh(device, p);
+                bounds = bounds.union(&self.meshes[mesh.0 as usize].bounds);
+                parts.push((mesh, p.material.map(|m| mat_ids[m]).unwrap_or(self.default_material)));
+            }
+            out.push(KitPiece { name: node.name.clone(), transform: globals[ni], parts, bounds });
+        }
+        let names = data.materials.iter().map(|m| m.name.clone()).zip(mat_ids.iter().copied()).collect();
+        (out, names)
+    }
+}
+
+pub fn material_desc_from_data(m: &MaterialData, tex_ids: &[TextureId]) -> MaterialDesc {
+    let t = |r: &Option<dirgon_assets::TexRef>| r.as_ref().map(|r| tex_ids[r.texture]);
+    let (uv_scale, uv_offset) = m.base_color_tex.as_ref().map(|r| (r.uv_scale, r.uv_offset)).unwrap_or(([1.0; 2], [0.0; 2]));
+    MaterialDesc {
+        base_color: m.base_color,
+        base_color_tex: t(&m.base_color_tex),
+        metallic: m.metallic,
+        roughness: m.roughness,
+        metallic_roughness_tex: t(&m.metallic_roughness_tex),
+        normal_tex: t(&m.normal_tex),
+        normal_scale: m.normal_scale,
+        occlusion_tex: t(&m.occlusion_tex),
+        occlusion_strength: m.occlusion_strength,
+        emissive: m.emissive,
+        emissive_tex: t(&m.emissive_tex),
+        alpha_mode: m.alpha_mode,
+        double_sided: m.double_sided,
+        uv_scale,
+        uv_offset,
+    }
+}

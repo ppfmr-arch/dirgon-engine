@@ -1,0 +1,18 @@
+[package]
+name = "dirgon_assets"
+description = "Dirgon Engine asset pipeline: glTF/GLB, textures, HDR environments, async loading"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+gltf.workspace = true
+image.workspace = true
+rayon.workspace = true
+crossbeam-channel.workspace = true
+log.workspace = true
+anyhow.workspace = true
+half = { version = "2", features = ["bytemuck"] }
+meshopt = "0.7"
+bytemuck.workspace = true
