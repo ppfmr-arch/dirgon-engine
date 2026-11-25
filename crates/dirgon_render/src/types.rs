@@ -22,7 +22,14 @@ pub struct FrameUniform {
     pub env_params: [f32; 4],
     pub screen: [f32; 4],
     pub sh: [[f32; 4]; 9],
+    /// x: active point light count.
+    pub light_info: [f32; 4],
+    /// Per light: [position, range], [linear colour * intensity, unused].
+    pub lights: [[f32; 4]; 2 * MAX_POINT_LIGHTS],
 }
+
+/// Point lights shaded per frame (forward, unshadowed). Extra lights are dropped by distance.
+pub const MAX_POINT_LIGHTS: usize = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

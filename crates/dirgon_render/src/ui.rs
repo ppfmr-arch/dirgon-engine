@@ -29,6 +29,8 @@ pub enum UiCmd {
     Image { tex: TextureId, corners: [Vec2; 4], uvs: [Vec2; 4], color: [f32; 4], clip: Option<(Vec2, Vec2, f32)> },
     Star { center: Vec2, radius: f32, color: [f32; 4], border: f32 },
     Tri { pts: [Vec2; 3], color: [f32; 4] },
+    /// Anti-aliased segment with round caps.
+    Line { a: Vec2, b: Vec2, thickness: f32, color: [f32; 4] },
 }
 
 /// Commands recorded by the game for one frame (colours are sRGB, 0..1).
@@ -86,6 +88,19 @@ impl UiFrame {
     }
     pub fn tri(&mut self, pts: [Vec2; 3], color: [f32; 4]) {
         self.cmds.push(UiCmd::Tri { pts, color });
+    }
+    /// Anti-aliased line segment (radar walls, crosshair arms, graphs).
+    pub fn line(&mut self, a: Vec2, b: Vec2, thickness: f32, color: [f32; 4]) {
+        self.cmds.push(UiCmd::Line { a, b, thickness, color });
+    }
+    /// Closed or open polyline.
+    pub fn polyline(&mut self, pts: &[Vec2], thickness: f32, color: [f32; 4], closed: bool) {
+        for w in pts.windows(2) {
+            self.line(w[0], w[1], thickness, color);
+        }
+        if closed && pts.len() > 2 {
+            self.line(pts[pts.len() - 1], pts[0], thickness, color);
+        }
     }
 }
 
@@ -403,6 +418,20 @@ impl UiRenderer {
                     // Degenerate quad (pts[2] twice) with a fully covering SDF: solid fill.
                     let corners = [pts[0], pts[1], pts[2], pts[2]];
                     self.push_quad(None, corners, [Vec2::ZERO; 4], [Vec2::ZERO; 4], *color, [1e6, 1e6, 0.0, 0.0], 0.0);
+                }
+                UiCmd::Line { a, b, thickness, color } => {
+                    let d = *b - *a;
+                    let len = d.length();
+                    let dir = if len > 1e-4 { d / len } else { Vec2::X };
+                    let nrm = Vec2::new(-dir.y, dir.x);
+                    let r = thickness * 0.5;
+                    // Capsule SDF in the segment's own frame; 1 px padding for anti-aliasing.
+                    let hx = len * 0.5 + r + 1.0;
+                    let hy = r + 1.0;
+                    let c = (*a + *b) * 0.5;
+                    let locals = [Vec2::new(-hx, -hy), Vec2::new(hx, -hy), Vec2::new(hx, hy), Vec2::new(-hx, hy)];
+                    let corners = locals.map(|l| c + dir * l.x + nrm * l.y);
+                    self.push_quad(None, corners, [Vec2::ZERO; 4], locals, *color, [len * 0.5 + r, r, r, 0.0], 0.0);
                 }
                 UiCmd::Image { tex, corners, uvs, color, clip } => {
                     let (locals, params) = match clip {

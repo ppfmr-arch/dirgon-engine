@@ -228,6 +228,24 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
         color += (diff + spec) * frame.sun_color.rgb * nol * shadow;
     }
 
+    // --- dynamic point lights (muzzle flashes, lamps, explosions) ---
+    let n_lights = u32(frame.light_info.x);
+    for (var li = 0u; li < n_lights; li++) {
+        let lp = frame.lights[li * 2u];
+        let lc = frame.lights[li * 2u + 1u].rgb;
+        let to_l = lp.xyz - in.world_pos;
+        let d2 = dot(to_l, to_l);
+        if (d2 >= lp.w * lp.w) { continue; }
+        let ld = to_l * inverseSqrt(max(d2, 1e-6));
+        let pl_nol = clamp(dot(n, ld), 0.0, 1.0);
+        if (pl_nol <= 0.0) { continue; }
+        let ph = normalize(v + ld);
+        let pf = f_schlick(f0, clamp(dot(v, ph), 0.0, 1.0));
+        let pspec = d_ggx(clamp(dot(n, ph), 0.0, 1.0), a) * v_smith_ggx_correlated(nov, pl_nol, a) * pf;
+        let pdiff = diffuse_color * (vec3<f32>(1.0) - pf) / PI;
+        color += (pdiff + pspec) * lc * pl_nol * point_light_falloff(d2, lp.w);
+    }
+
     // --- image based lighting ---
     let ibl = frame.sun_color.w;
     let irradiance = sh_irradiance(n);

@@ -16,7 +16,7 @@ use wgpu::util::DeviceExt;
 pub use culling::Frustum;
 pub use resources::{GpuModel, KitPiece, MaterialDesc, MaterialId, MeshId, ModelId, ModelPart, TextureId};
 // (TrackedResources is defined in this file.)
-pub use types::{LineVertex, Particle};
+pub use types::{LineVertex, MAX_POINT_LIGHTS, Particle};
 pub use ui::{Align, UiFrame};
 
 use resources::Resources;
@@ -173,9 +173,24 @@ impl DrawInstance {
     }
 }
 
+/// Dynamic point light (unshadowed). `color` is linear RGB already multiplied by intensity;
+/// the light fades smoothly to zero at `range` metres.
+#[derive(Clone, Copy, Debug)]
+pub struct PointLight {
+    pub position: Vec3,
+    pub range: f32,
+    pub color: Vec3,
+}
+
 pub struct FrameInput<'a> {
     pub camera: Camera,
     pub draws: &'a [DrawInstance],
+    /// First-person layer (weapon in hands): drawn after the scene over a cleared depth buffer
+    /// with its own field of view, so it never clips into walls and ignores scope zoom.
+    pub overlay: &'a [DrawInstance],
+    pub overlay_particles: &'a [Particle],
+    pub overlay_fov: f32,
+    pub lights: &'a [PointLight],
     pub joint_palette: &'a [Mat4],
     pub lines: &'a [LineVertex],
     pub lighting: &'a Lighting,
@@ -263,6 +278,8 @@ pub struct Renderer {
     post_layout: wgpu::BindGroupLayout,
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
+    overlay_frame_buffer: wgpu::Buffer,
+    overlay_frame_bind_group: wgpu::BindGroup,
     shadow_pass_buffer: wgpu::Buffer,
     shadow_bind_group: wgpu::BindGroup,
     joint_buffer: wgpu::Buffer,
@@ -299,6 +316,7 @@ pub struct Renderer {
     pending_screenshot: Option<std::path::PathBuf>,
     pub stats: RenderStats,
     batches: Vec<Batch>,
+    overlay_batches: Vec<Batch>,
     shadow_batches: Vec<Vec<Batch>>,
     instance_data: Vec<InstanceRaw>,
 }
@@ -439,6 +457,12 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let overlay_frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("overlay frame uniform"),
+            size: std::mem::size_of::<FrameUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let shadow_pass_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shadow pass uniforms"),
             size: (std::mem::size_of::<ShadowPassUniform>() * CASCADES) as u64,
@@ -524,6 +548,16 @@ impl Renderer {
         let environment = Self::make_environment(&device, &queue, &env_data);
         let frame_bind_group =
             Self::make_frame_bind_group(&device, &frame_layout, &frame_buffer, &shadow_array_view, &shadow_sampler, &environment, &env_sampler, &joint_buffer);
+        let overlay_frame_bind_group = Self::make_frame_bind_group(
+            &device,
+            &frame_layout,
+            &overlay_frame_buffer,
+            &shadow_array_view,
+            &shadow_sampler,
+            &environment,
+            &env_sampler,
+            &joint_buffer,
+        );
         let shadow_bind_group = Self::make_shadow_bind_group(&device, &shadow_layout, &shadow_pass_buffer, &joint_buffer);
 
         // ---- pipelines ------------------------------------------------------------------------
@@ -798,6 +832,8 @@ impl Renderer {
             post_layout,
             frame_buffer,
             frame_bind_group,
+            overlay_frame_buffer,
+            overlay_frame_bind_group,
             shadow_pass_buffer,
             shadow_bind_group,
             joint_buffer,
@@ -831,6 +867,7 @@ impl Renderer {
             pending_screenshot: None,
             stats: RenderStats::default(),
             batches: Vec::new(),
+            overlay_batches: Vec::new(),
             shadow_batches: (0..CASCADES).map(|_| Vec::new()).collect(),
             instance_data: Vec::new(),
         })
@@ -1029,6 +1066,11 @@ impl Renderer {
         }
         self.create_material(&d)
     }
+    /// Rewrite a material's factors (colour, emissive, metal/rough, UV transform, alpha mode).
+    /// Textures stay as created. Cheap: one small buffer write; use it to animate UV scroll or glow.
+    pub fn update_material(&mut self, id: MaterialId, desc: &MaterialDesc) {
+        self.res.update_material(&self.queue, id, desc);
+    }
     /// Register a TTF/OTF font for the UI; returns its id for `UiFrame::text`.
     pub fn ui_add_font(&mut self, bytes: &[u8]) -> Result<u8> {
         self.ui.add_font(bytes).map_err(|e| anyhow::anyhow!("font: {e}"))
@@ -1046,16 +1088,24 @@ impl Renderer {
 
     pub fn set_environment(&mut self, env: &EnvironmentData) {
         self.environment = Self::make_environment(&self.device, &self.queue, env);
-        self.frame_bind_group = Self::make_frame_bind_group(
-            &self.device,
-            &self.frame_layout,
-            &self.frame_buffer,
-            &self.shadow_array_view,
-            &self.shadow_sampler,
-            &self.environment,
-            &self.env_sampler,
-            &self.joint_buffer,
-        );
+        self.rebuild_frame_groups();
+    }
+
+    fn rebuild_frame_groups(&mut self) {
+        let make = |buf: &wgpu::Buffer| {
+            Self::make_frame_bind_group(
+                &self.device,
+                &self.frame_layout,
+                buf,
+                &self.shadow_array_view,
+                &self.shadow_sampler,
+                &self.environment,
+                &self.env_sampler,
+                &self.joint_buffer,
+            )
+        };
+        self.frame_bind_group = make(&self.frame_buffer);
+        self.overlay_frame_bind_group = make(&self.overlay_frame_buffer);
     }
 
     /// Direction towards the sun and its irradiance as extracted from the environment.
@@ -1130,16 +1180,7 @@ impl Renderer {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.frame_bind_group = Self::make_frame_bind_group(
-                &self.device,
-                &self.frame_layout,
-                &self.frame_buffer,
-                &self.shadow_array_view,
-                &self.shadow_sampler,
-                &self.environment,
-                &self.env_sampler,
-                &self.joint_buffer,
-            );
+            self.rebuild_frame_groups();
             self.shadow_bind_group = Self::make_shadow_bind_group(&self.device, &self.shadow_layout, &self.shadow_pass_buffer, &self.joint_buffer);
         }
     }
@@ -1264,7 +1305,45 @@ impl Renderer {
                 }
             }
         }
+        // ---- first-person overlay batches (no shadow casting, no LOD) ----
+        self.overlay_batches.clear();
+        for draw in input.overlay {
+            let model = &self.res.models[draw.model.0 as usize];
+            for part in &model.parts {
+                let world = draw.transform * part.local;
+                let wb = part.bounds.transformed(&world);
+                let mat = &self.res.materials[part.material.0 as usize];
+                let alpha = match mat.alpha {
+                    AlphaMode::Opaque => 0u8,
+                    AlphaMode::Mask(_) => 1,
+                    AlphaMode::Blend => 2,
+                };
+                let pipe = PipeKey { skinned: part.skinned, alpha, double_sided: mat.double_sided }.index();
+                let mesh_bits = (part.mesh.0 as u64 & 0xF_FFFF) << 4;
+                let mat_bits = (part.material.0 as u64 & 0xFF_FFFF) << 24;
+                self.overlay_batches.push(Batch {
+                    key: ((pipe as u64) << 48) | mat_bits | mesh_bits,
+                    pipe,
+                    material: part.material,
+                    mesh: part.mesh,
+                    lod: 0,
+                    instance: InstanceRaw { model: m4(&world), extra: [draw.joint_offset, 0, 0, 0] },
+                    depth: (wb.center() - cam.position).length(),
+                });
+            }
+        }
         // Opaque/mask: by state; blend: back to front.
+        let order = |a: &Batch, b: &Batch| {
+            let ab = a.pipe % 6 / 2 == 2;
+            let bb = b.pipe % 6 / 2 == 2;
+            match (ab, bb) {
+                (true, true) => b.depth.partial_cmp(&a.depth).unwrap_or(std::cmp::Ordering::Equal),
+                (false, false) => a.key.cmp(&b.key),
+                (false, true) => std::cmp::Ordering::Less,
+                (true, false) => std::cmp::Ordering::Greater,
+            }
+        };
+        self.overlay_batches.sort_unstable_by(order);
         self.batches.sort_unstable_by(|a, b| {
             let ab = a.pipe % 6 / 2 == 2;
             let bb = b.pipe % 6 / 2 == 2;
@@ -1282,6 +1361,8 @@ impl Renderer {
         // ---- instance data (main first, then cascades) ----
         self.instance_data.clear();
         self.instance_data.extend(self.batches.iter().map(|b| b.instance));
+        let overlay_base = self.instance_data.len() as u32;
+        self.instance_data.extend(self.overlay_batches.iter().map(|b| b.instance));
         let mut shadow_base = [0u32; CASCADES];
         for c in 0..CASCADES {
             shadow_base[c] = self.instance_data.len() as u32;
@@ -1300,6 +1381,11 @@ impl Renderer {
         });
         let n_alpha = self.particle_scratch.len() as u32;
         self.particle_scratch.extend(input.particles.iter().filter(|p| p.kind != 1.0 && p.kind != 3.0).copied());
+        let n_world_particles = self.particle_scratch.len() as u32;
+        self.particle_scratch.extend(input.overlay_particles.iter().filter(|p| p.kind == 1.0 || p.kind == 3.0).copied());
+        let n_overlay_alpha = self.particle_scratch.len() as u32 - n_world_particles;
+        self.particle_scratch.extend(input.overlay_particles.iter().filter(|p| p.kind != 1.0 && p.kind != 3.0).copied());
+        let n_overlay_particles = self.particle_scratch.len() as u32 - n_world_particles;
         if self.particle_scratch.len() > self.particle_capacity {
             self.particle_capacity = self.particle_scratch.len().next_power_of_two();
             self.particle_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1312,7 +1398,7 @@ impl Renderer {
         if !self.particle_scratch.is_empty() {
             self.queue.write_buffer(&self.particle_buffer, 0, bytemuck::cast_slice(&self.particle_scratch));
         }
-        let n_particles = self.particle_scratch.len() as u32;
+        let n_particles = n_world_particles;
         if !self.instance_data.is_empty() {
             self.queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&self.instance_data));
         }
@@ -1354,8 +1440,39 @@ impl Renderer {
             env_params: [env.env_mips as f32, std::f32::consts::PI / env.env_height as f32, lt.sky_intensity, lt.exposure],
             screen: [w as f32, h as f32, 1.0 / w as f32, 1.0 / h as f32],
             sh,
+            light_info: [0.0; 4],
+            lights: [[0.0; 4]; 2 * MAX_POINT_LIGHTS],
         };
+        let mut fu = fu;
+        {
+            // Nearest lights win when more than the shader budget are requested.
+            let mut ls: Vec<&PointLight> = input.lights.iter().filter(|l| l.range > 0.0).collect();
+            if ls.len() > MAX_POINT_LIGHTS {
+                ls.sort_by(|a, b| {
+                    let da = (a.position - cam_pos).length() - a.range;
+                    let db = (b.position - cam_pos).length() - b.range;
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                ls.truncate(MAX_POINT_LIGHTS);
+            }
+            for (i, l) in ls.iter().enumerate() {
+                fu.lights[i * 2] = [l.position.x, l.position.y, l.position.z, l.range];
+                fu.lights[i * 2 + 1] = [l.color.x, l.color.y, l.color.z, 0.0];
+            }
+            fu.light_info[0] = ls.len() as f32;
+        }
         self.queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&fu));
+        let has_overlay = !self.overlay_batches.is_empty() || n_overlay_particles > 0;
+        if has_overlay {
+            let ov_cam = Camera { fov_y: input.overlay_fov.clamp(0.1, 3.0), near: 0.01, ..cam };
+            let ov_proj = ov_cam.projection(aspect);
+            let ov_vp = ov_proj * cam.view;
+            let mut ofu = fu;
+            ofu.proj = m4(&ov_proj);
+            ofu.view_proj = m4(&ov_vp);
+            ofu.inv_view_proj = m4(&ov_vp.inverse());
+            self.queue.write_buffer(&self.overlay_frame_buffer, 0, bytemuck::bytes_of(&ofu));
+        }
         let mut sp = [ShadowPassUniform { light_vp: [[0.0; 4]; 4], _pad: [0.0; 48] }; CASCADES];
         for (i, c) in cascades.iter().enumerate() {
             sp[i].light_vp = m4(&c.view_proj);
@@ -1429,16 +1546,18 @@ impl Renderer {
         {
             let t = &self.targets;
             let (view, resolve) = match &t.msaa_color {
-                Some(m) => (m, Some(&t.hdr)),
+                Some(m) => (m, if has_overlay { None } else { Some(&t.hdr) }),
                 None => (&t.hdr, None),
             };
+            // With an overlay the multisampled image is kept and resolved by the overlay pass.
+            let color_store = if has_overlay || t.msaa_color.is_none() { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
                     depth_slice: None,
                     resolve_target: resolve,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Discard },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: color_store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &t.depth,
@@ -1510,6 +1629,80 @@ impl Renderer {
                 if n_particles > n_alpha {
                     pass.set_pipeline(&self.particle_add_pipeline);
                     pass.draw(0..6, n_alpha..n_particles);
+                }
+            }
+        }
+
+        // ---- first-person overlay: cleared depth, own projection ----
+        if has_overlay {
+            let t = &self.targets;
+            let (view, resolve) = match &t.msaa_color {
+                Some(m) => (m, Some(&t.hdr)),
+                None => (&t.hdr, None),
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("overlay"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: resolve,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: if t.msaa_color.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &t.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.overlay_frame_bind_group, &[]);
+            pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+            let list = &self.overlay_batches;
+            let mut i = 0;
+            let mut cur_pipe = usize::MAX;
+            while i < list.len() {
+                let b = &list[i];
+                let is_blend = b.pipe % 6 / 2 == 2;
+                let mut j = i + 1;
+                if !is_blend {
+                    while j < list.len() && list[j].key == b.key {
+                        j += 1;
+                    }
+                }
+                if b.pipe != cur_pipe {
+                    pass.set_pipeline(&self.main_pipelines[b.pipe]);
+                    cur_pipe = b.pipe;
+                }
+                pass.set_bind_group(1, &self.res.materials[b.material.0 as usize].bind_group, &[]);
+                let mesh = &self.res.meshes[b.mesh.0 as usize];
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                if let Some(s) = &mesh.skin {
+                    pass.set_vertex_buffer(2, s.slice(..));
+                }
+                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                let (first, count, _) = mesh.lods[0];
+                let base = overlay_base + i as u32;
+                pass.draw_indexed(first..first + count, 0, base..base + (j - i) as u32);
+                stats.draw_calls += 1;
+                stats.instances += (j - i) as u32;
+                stats.triangles += (count as u64 / 3) * (j - i) as u64;
+                i = j;
+            }
+            if n_overlay_particles > 0 {
+                pass.set_vertex_buffer(0, self.particle_buffer.slice(..));
+                let start = n_world_particles;
+                if n_overlay_alpha > 0 {
+                    pass.set_pipeline(&self.particle_alpha_pipeline);
+                    pass.draw(0..6, start..start + n_overlay_alpha);
+                }
+                if n_overlay_particles > n_overlay_alpha {
+                    pass.set_pipeline(&self.particle_add_pipeline);
+                    pass.draw(0..6, start + n_overlay_alpha..start + n_overlay_particles);
                 }
             }
         }

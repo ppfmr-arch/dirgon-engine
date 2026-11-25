@@ -16,5 +16,6 @@ pub use dirgon_assets as assets;
 pub use dirgon_audio as audio;
 pub use dirgon_core as core;
 pub use dirgon_core::{Input, KeyCode, MouseButton, Time, Transform, glam};
+pub use dirgon_net as net;
 pub use dirgon_physics as physics;
 pub use dirgon_render as render;

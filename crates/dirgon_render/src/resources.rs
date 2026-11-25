@@ -33,6 +33,7 @@ pub struct GpuMesh {
 
 pub struct GpuMaterial {
     pub bind_group: wgpu::BindGroup,
+    pub buffer: wgpu::Buffer,
     pub alpha: AlphaMode,
     pub double_sided: bool,
 }
@@ -325,22 +326,11 @@ impl Resources {
     }
 
     pub fn create_material(&mut self, device: &wgpu::Device, d: &MaterialDesc) -> MaterialId {
-        let (mode, cutoff) = match d.alpha_mode {
-            AlphaMode::Opaque => (0u32, 0.5),
-            AlphaMode::Mask(c) => (1, c),
-            AlphaMode::Blend => (2, 0.0),
-        };
-        let u = MaterialUniform {
-            base_color: d.base_color,
-            emissive: [d.emissive[0], d.emissive[1], d.emissive[2], d.normal_scale],
-            params: [d.metallic, d.roughness, d.occlusion_strength, cutoff],
-            uv_transform: [d.uv_scale[0], d.uv_scale[1], d.uv_offset[0], d.uv_offset[1]],
-            flags: [mode, d.double_sided as u32, 0, 0],
-        };
+        let u = material_uniform(d);
         let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("material"),
             contents: bytemuck::bytes_of(&u),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let view = |t: Option<TextureId>, fallback: TextureId| &self.textures[t.unwrap_or(fallback).0 as usize].view;
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -359,9 +349,25 @@ impl Resources {
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.material_sampler) },
             ],
         });
-        self.materials.push(GpuMaterial { bind_group, alpha: d.alpha_mode, double_sided: d.double_sided });
+        self.materials.push(GpuMaterial { bind_group, buffer: buf, alpha: d.alpha_mode, double_sided: d.double_sided });
         self.descs.push(d.clone());
         MaterialId(self.materials.len() as u32 - 1)
+    }
+
+    /// Rewrite the uniform factors of an existing material (its textures are kept).
+    pub fn update_material(&mut self, queue: &wgpu::Queue, id: MaterialId, d: &MaterialDesc) {
+        let Some(m) = self.materials.get_mut(id.0 as usize) else { return };
+        queue.write_buffer(&m.buffer, 0, bytemuck::bytes_of(&material_uniform(d)));
+        m.alpha = d.alpha_mode;
+        m.double_sided = d.double_sided;
+        let keep = &self.descs[id.0 as usize];
+        let mut nd = d.clone();
+        nd.base_color_tex = keep.base_color_tex;
+        nd.metallic_roughness_tex = keep.metallic_roughness_tex;
+        nd.normal_tex = keep.normal_tex;
+        nd.occlusion_tex = keep.occlusion_tex;
+        nd.emissive_tex = keep.emissive_tex;
+        self.descs[id.0 as usize] = nd;
     }
 
     pub fn add_model(&mut self, model: GpuModel) -> ModelId {
@@ -473,5 +479,20 @@ pub fn material_desc_from_data(m: &MaterialData, tex_ids: &[TextureId]) -> Mater
         double_sided: m.double_sided,
         uv_scale,
         uv_offset,
+    }
+}
+
+fn material_uniform(d: &MaterialDesc) -> MaterialUniform {
+    let (mode, cutoff) = match d.alpha_mode {
+        AlphaMode::Opaque => (0u32, 0.5),
+        AlphaMode::Mask(c) => (1, c),
+        AlphaMode::Blend => (2, 0.0),
+    };
+    MaterialUniform {
+        base_color: d.base_color,
+        emissive: [d.emissive[0], d.emissive[1], d.emissive[2], d.normal_scale],
+        params: [d.metallic, d.roughness, d.occlusion_strength, cutoff],
+        uv_transform: [d.uv_scale[0], d.uv_scale[1], d.uv_offset[0], d.uv_offset[1]],
+        flags: [mode, d.double_sided as u32, 0, 0],
     }
 }

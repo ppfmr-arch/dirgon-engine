@@ -656,6 +656,7 @@ dependencies = [
  "dirgon_assets",
  "dirgon_audio",
  "dirgon_core",
+ "dirgon_net",
  "dirgon_physics",
  "dirgon_render",
  "glam",
@@ -699,6 +700,13 @@ dependencies = [
  "glam",
  "log",
  "winit",
+]
+
+[[package]]
+name = "dirgon_net"
+version = "0.1.0"
+dependencies = [
+ "log",
 ]
 
 [[package]]

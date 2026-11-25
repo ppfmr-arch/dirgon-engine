@@ -1,6 +1,8 @@
 //! Dirgon audio: a small software mixer on top of cpal. Sounds are mono PCM; voices can be 2D
 //! or positioned in 3D (distance attenuation + stereo pan relative to the listener), pitched,
-//! looped and updated every frame. If no output device exists the API becomes a no-op.
+//! looped and updated every frame. Sounds come from WAV files or from PCM generated in memory
+//! (procedural sound design). Voices are routed to buses (SFX, music, UI) with their own gain,
+//! and can be muffled with a one-pole low-pass. If no output device exists the API is a no-op.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -13,6 +15,17 @@ use glam::Vec3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VoiceId(u64);
 
+/// Mixer bus a voice is routed to; each bus has its own volume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Bus {
+    #[default]
+    Sfx = 0,
+    Music = 1,
+    Ui = 2,
+}
+
+const BUSES: usize = 3;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Play {
     pub gain: f32,
@@ -22,11 +35,15 @@ pub struct Play {
     pub pos: Option<Vec3>,
     /// Distance at which the voice starts to attenuate.
     pub min_dist: f32,
+    pub bus: Bus,
+    /// One-pole low-pass coefficient in (0, 1]; 1 = unfiltered, ~0.1 = heavily muffled
+    /// (occluded or far away sounds).
+    pub lowpass: f32,
 }
 
 impl Default for Play {
     fn default() -> Self {
-        Self { gain: 1.0, pitch: 1.0, looped: false, pos: None, min_dist: 3.0 }
+        Self { gain: 1.0, pitch: 1.0, looped: false, pos: None, min_dist: 3.0, bus: Bus::Sfx, lowpass: 1.0 }
     }
 }
 
@@ -38,6 +55,10 @@ struct Sound {
 struct Voice {
     id: u64,
     data: Arc<Vec<f32>>,
+    rate: f32,
+    bus: usize,
+    lowpass: f32,
+    lp_state: f32,
     pos: f64,
     step: f64,
     gain_l: f32,
@@ -52,6 +73,7 @@ struct Voice {
 struct Mixer {
     voices: Vec<Voice>,
     master: f32,
+    bus_gain: [f32; BUSES],
 }
 
 impl Mixer {
@@ -73,7 +95,12 @@ impl Mixer {
                 let t = (v.pos - i as f64) as f32;
                 let a = v.data[i];
                 let b = if i + 1 < v.data.len() { v.data[i + 1] } else if v.looped { v.data[0] } else { 0.0 };
-                let s = a + (b - a) * t;
+                let mut s = a + (b - a) * t;
+                if v.lowpass < 1.0 {
+                    v.lp_state += (s - v.lp_state) * v.lowpass;
+                    s = v.lp_state;
+                }
+                s *= self.bus_gain[v.bus];
                 // De-zipper gain changes.
                 v.gain_l += (v.target_l - v.gain_l) * 0.002;
                 v.gain_r += (v.target_r - v.gain_r) * 0.002;
@@ -108,7 +135,7 @@ pub struct Audio {
 impl Audio {
     /// Opens the default output device; on failure audio is silently disabled.
     pub fn new() -> Self {
-        let mixer = Arc::new(Mutex::new(Mixer { voices: Vec::new(), master: 0.8 }));
+        let mixer = Arc::new(Mutex::new(Mixer { voices: Vec::new(), master: 0.8, bus_gain: [1.0; BUSES] }));
         let (stream, rate) = match Self::open(mixer.clone()) {
             Ok(v) => v,
             Err(e) => {
@@ -182,6 +209,16 @@ impl Audio {
         Ok(())
     }
 
+    /// Register mono PCM samples (-1..1) generated or decoded by the game under `name`.
+    pub fn load_pcm(&mut self, name: &str, samples: Vec<f32>, sample_rate: u32) {
+        self.sounds.insert(name.to_string(), Sound { data: Arc::new(samples), rate: sample_rate as f32 });
+    }
+
+    /// Duration of a loaded sound in seconds.
+    pub fn duration(&self, name: &str) -> Option<f32> {
+        self.sounds.get(name).map(|s| s.data.len() as f32 / s.rate)
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.sounds.contains_key(name)
     }
@@ -216,7 +253,22 @@ impl Audio {
         }
         let id = self.next;
         self.next += 1;
-        let v = Voice { id, data: s.data.clone(), pos: 0.0, step: (s.rate / self.out_rate * p.pitch) as f64, gain_l: l, gain_r: r, target_l: l, target_r: r, looped: p.looped, done: false };
+        let v = Voice {
+            id,
+            data: s.data.clone(),
+            rate: s.rate,
+            bus: p.bus as usize,
+            lowpass: p.lowpass.clamp(0.001, 1.0),
+            lp_state: 0.0,
+            pos: 0.0,
+            step: (s.rate / self.out_rate * p.pitch) as f64,
+            gain_l: l,
+            gain_r: r,
+            target_l: l,
+            target_r: r,
+            looped: p.looped,
+            done: false,
+        };
         if let Ok(mut m) = self.mixer.lock() {
             if m.voices.len() > 96 {
                 // Drop the oldest one-shot to stay within budget.
@@ -241,14 +293,38 @@ impl Audio {
         let p = *p;
         let (l, r) = self.gains(&p);
         let rate = self.out_rate;
-        let sounds = &self.sounds;
-        if let Ok(mut m) = self.mixer.lock() {
-            if let Some(v) = m.voices.iter_mut().find(|v| v.id == id.0) {
+        if let Ok(mut m) = self.mixer.lock()
+            && let Some(v) = m.voices.iter_mut().find(|v| v.id == id.0) {
                 v.target_l = l;
                 v.target_r = r;
-                let src_rate = sounds.values().find(|s| Arc::ptr_eq(&s.data, &v.data)).map(|s| s.rate).unwrap_or(44100.0);
-                v.step = (src_rate / rate * pitch) as f64;
+                v.step = (v.rate / rate * pitch) as f64;
             }
+    }
+
+    /// Change the low-pass of a looping voice (e.g. muffle music under a menu).
+    pub fn set_lowpass(&mut self, id: VoiceId, lowpass: f32) {
+        if let Ok(mut m) = self.mixer.lock()
+            && let Some(v) = m.voices.iter_mut().find(|v| v.id == id.0) {
+                v.lowpass = lowpass.clamp(0.001, 1.0);
+            }
+    }
+
+    pub fn is_playing(&self, id: VoiceId) -> bool {
+        self.mixer.lock().map(|m| m.voices.iter().any(|v| v.id == id.0)).unwrap_or(false)
+    }
+
+    /// Stop every voice (e.g. when leaving a match).
+    pub fn stop_all(&mut self) {
+        self.params.clear();
+        if let Ok(mut m) = self.mixer.lock() {
+            m.voices.clear();
+        }
+    }
+
+    /// Volume of a bus (0..1+); applies to playing voices immediately.
+    pub fn set_bus_gain(&mut self, bus: Bus, gain: f32) {
+        if let Ok(mut m) = self.mixer.lock() {
+            m.bus_gain[bus as usize] = gain.max(0.0);
         }
     }
 
@@ -269,5 +345,47 @@ impl Audio {
 impl Default for Audio {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixer_applies_bus_gain_and_lowpass() {
+        let data = Arc::new(vec![1.0f32; 64]);
+        let mk = |bus: usize, lowpass: f32| Voice {
+            id: 1,
+            data: data.clone(),
+            rate: 48000.0,
+            bus,
+            lowpass,
+            lp_state: 0.0,
+            pos: 0.0,
+            step: 1.0,
+            gain_l: 1.0,
+            gain_r: 1.0,
+            target_l: 1.0,
+            target_r: 1.0,
+            looped: false,
+            done: false,
+        };
+        let mut m = Mixer { voices: vec![mk(1, 1.0)], master: 1.0, bus_gain: [1.0, 0.0, 1.0] };
+        let mut out = vec![0.0; 16];
+        m.render(&mut out, 2);
+        assert!(out.iter().all(|s| *s == 0.0), "muted music bus");
+        let mut m = Mixer { voices: vec![mk(0, 0.1)], master: 1.0, bus_gain: [1.0; BUSES] };
+        m.render(&mut out, 2);
+        assert!(out[0] < out[14] && out[14] < 1.0, "low-pass ramps up: {:?}", out);
+    }
+
+    #[test]
+    fn pcm_registration_without_device() {
+        let mut a = Audio { sounds: HashMap::new(), mixer: Arc::new(Mutex::new(Mixer::default())), _stream: None, out_rate: 48000.0, next: 1, listener: (Vec3::ZERO, Vec3::X), params: HashMap::new() };
+        a.load_pcm("beep", vec![0.0; 24000], 48000);
+        assert!(a.has("beep"));
+        assert_eq!(a.duration("beep"), Some(0.5));
+        assert!(a.play("beep", Play::default()).is_none(), "no device: silent no-op");
     }
 }

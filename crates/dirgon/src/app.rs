@@ -7,14 +7,14 @@ use std::time::Instant;
 use anyhow::Result;
 use dirgon_assets::AssetLoader;
 use dirgon_core::{Input, KeyCode, Time, Transform};
-use dirgon_render::{Camera, DrawInstance, FrameInput, Lighting, ModelId, Renderer, RendererSettings, UiFrame};
+use dirgon_render::{Camera, DrawInstance, FrameInput, Lighting, ModelId, PointLight, Renderer, RendererSettings, UiFrame};
 use glam::{Mat4, Vec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
-use winit::window::{CursorGrabMode, Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::debug::{DebugDraw, Profiler};
 use crate::scene::{MeshRenderer, Scene};
@@ -30,6 +30,11 @@ pub struct AppConfig {
     pub exit_after_frames: Option<u64>,
     /// Fixed simulation dt (deterministic captures). `None` = real time.
     pub fixed_dt: Option<f32>,
+    /// Engine-managed mouse capture: grab on click, release on Escape. Games with menus
+    /// turn this off and call [`Engine::set_cursor_captured`] themselves.
+    pub auto_cursor: bool,
+    /// Start in borderless fullscreen.
+    pub fullscreen: bool,
 }
 
 impl Default for AppConfig {
@@ -42,6 +47,8 @@ impl Default for AppConfig {
             screenshots: Vec::new(),
             exit_after_frames: None,
             fixed_dt: None,
+            auto_cursor: true,
+            fullscreen: false,
         }
     }
 }
@@ -62,7 +69,16 @@ pub struct Engine {
     pub ui: UiFrame,
     /// Particles to draw this frame (the game owns simulation).
     pub particles: Vec<dirgon_render::Particle>,
+    /// Particles drawn in the first-person overlay layer (muzzle flash on the weapon in hands).
+    pub overlay_particles: Vec<dirgon_render::Particle>,
+    /// Vertical field of view of the overlay layer (radians); independent of scope zoom.
+    pub overlay_fov: f32,
+    /// Point lights for this frame (cleared after rendering).
+    pub lights: Vec<PointLight>,
+    /// See [`AppConfig::auto_cursor`]; may be changed at runtime.
+    pub auto_cursor: bool,
     draws: Vec<DrawInstance>,
+    overlay: Vec<DrawInstance>,
     joints: Vec<Mat4>,
     quit: bool,
     cursor_captured: bool,
@@ -79,8 +95,29 @@ impl Engine {
         self.draws.push(DrawInstance { model, transform, joint_offset: offset });
     }
 
+    /// Draw into the first-person overlay layer (depth cleared, `overlay_fov` projection).
+    pub fn draw_overlay(&mut self, model: ModelId, transform: Mat4) {
+        self.overlay.push(DrawInstance::new(model, transform));
+    }
+
+    pub fn light(&mut self, position: Vec3, range: f32, color: Vec3) {
+        self.lights.push(PointLight { position, range, color });
+    }
+
     pub fn quit(&mut self) {
         self.quit = true;
+    }
+
+    pub fn cursor_captured(&self) -> bool {
+        self.cursor_captured
+    }
+
+    pub fn set_fullscreen(&mut self, on: bool) {
+        self.window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.window.fullscreen().is_some()
     }
 
     pub fn set_cursor_captured(&mut self, on: bool) {
@@ -138,7 +175,7 @@ impl<G: Game> Runner<G> {
         e.time.advance(e.config.fixed_dt.unwrap_or(raw_dt));
 
         // Engine-level hotkeys.
-        if e.input.key_pressed(KeyCode::Escape) {
+        if e.auto_cursor && e.input.key_pressed(KeyCode::Escape) {
             e.set_cursor_captured(false);
         }
         if e.input.key_pressed(KeyCode::F3) {
@@ -174,6 +211,10 @@ impl<G: Game> Runner<G> {
         let input = FrameInput {
             camera: e.camera,
             draws: &e.draws,
+            overlay: &e.overlay,
+            overlay_particles: &e.overlay_particles,
+            overlay_fov: e.overlay_fov,
+            lights: &e.lights,
             joint_palette: &e.joints,
             lines: &e.debug.lines,
             lighting: &e.lighting,
@@ -187,6 +228,9 @@ impl<G: Game> Runner<G> {
         }
         e.profiler.record("render", t_render.elapsed().as_secs_f64() * 1000.0);
         e.draws.clear();
+        e.overlay.clear();
+        e.overlay_particles.clear();
+        e.lights.clear();
         e.joints.clear();
         e.debug.clear();
         e.ui.clear();
@@ -238,7 +282,8 @@ impl<G: Game> ApplicationHandler for Runner<G> {
         }
         let attrs = Window::default_attributes()
             .with_title(&self.config.title)
-            .with_inner_size(LogicalSize::new(self.config.width, self.config.height));
+            .with_inner_size(LogicalSize::new(self.config.width, self.config.height))
+            .with_fullscreen(self.config.fullscreen.then_some(Fullscreen::Borderless(None)));
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(err) => {
@@ -269,7 +314,12 @@ impl<G: Game> ApplicationHandler for Runner<G> {
             config: self.config.clone(),
             ui: UiFrame::default(),
             particles: Vec::new(),
+            overlay_particles: Vec::new(),
+            overlay_fov: 62f32.to_radians(),
+            lights: Vec::new(),
+            auto_cursor: self.config.auto_cursor,
             draws: Vec::new(),
+            overlay: Vec::new(),
             joints: Vec::new(),
             quit: false,
             cursor_captured: false,
@@ -281,7 +331,9 @@ impl<G: Game> ApplicationHandler for Runner<G> {
             return;
         }
         log::info!("game initialised in {:.2} s", t.elapsed().as_secs_f32());
-        engine.set_cursor_captured(true);
+        if engine.auto_cursor {
+            engine.set_cursor_captured(true);
+        }
         self.engine = Some(engine);
         self.last_frame = Instant::now();
     }
@@ -303,12 +355,26 @@ impl<G: Game> ApplicationHandler for Runner<G> {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    e.input.on_key(code, event.state == ElementState::Pressed);
+                    if event.repeat {
+                        if pressed {
+                            e.input.on_key_repeat(code);
+                        }
+                    } else {
+                        e.input.on_key(code, pressed);
+                    }
                 }
+                if pressed
+                    && let Some(t) = &event.text {
+                        e.input.on_text(t);
+                    }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                e.input.on_cursor_moved(position.x as f32, position.y as f32);
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if state == ElementState::Pressed && !e.cursor_captured {
+                if e.auto_cursor && state == ElementState::Pressed && !e.cursor_captured {
                     e.set_cursor_captured(true);
                 }
                 e.input.on_mouse_button(button, state == ElementState::Pressed);

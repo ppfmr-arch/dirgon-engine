@@ -11,6 +11,7 @@ dirgon_render.workspace = true
 dirgon_assets.workspace = true
 dirgon_physics.workspace = true
 dirgon_audio.workspace = true
+dirgon_net.workspace = true
 winit.workspace = true
 glam.workspace = true
 log.workspace = true

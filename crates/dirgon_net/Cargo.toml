@@ -1,0 +1,9 @@
+[package]
+name = "dirgon_net"
+description = "Dirgon Engine networking: UDP client/server with reliable-ordered and unreliable channels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+log.workspace = true

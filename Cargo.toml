@@ -6,11 +6,12 @@ members = [
     "crates/dirgon_assets",
     "crates/dirgon_physics",
     "crates/dirgon_audio",
+    "crates/dirgon_net",
     "crates/dirgon",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["Dirgon Engine contributors"]
@@ -21,6 +22,7 @@ dirgon_render = { path = "crates/dirgon_render" }
 dirgon_assets = { path = "crates/dirgon_assets" }
 dirgon_physics = { path = "crates/dirgon_physics" }
 dirgon_audio = { path = "crates/dirgon_audio" }
+dirgon_net = { path = "crates/dirgon_net" }
 dirgon = { path = "crates/dirgon" }
 
 wgpu = "30"

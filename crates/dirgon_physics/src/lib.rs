@@ -280,6 +280,23 @@ impl PhysicsWorld {
         contact
     }
 
+    /// True if an upright cylinder of `radius` spanning [y0, y1] overlaps any static box
+    /// (e.g. "is there head room to stand up from a crouch?").
+    pub fn cylinder_blocked(&self, pos: Vec3, radius: f32, y0: f32, y1: f32) -> bool {
+        let mut cands = Vec::new();
+        self.query(Vec2::new(pos.x, pos.z) - radius, Vec2::new(pos.x, pos.z) + radius, &mut cands);
+        cands.iter().any(|&id| {
+            let b = &self.boxes[id as usize];
+            if b.top() <= y0 || b.bottom() >= y1 {
+                return false;
+            }
+            let l = b.to_local(pos);
+            let dx = (l.x.abs() - b.half.x).max(0.0);
+            let dz = (l.z.abs() - b.half.z).max(0.0);
+            dx * dx + dz * dz < radius * radius
+        })
+    }
+
     /// Debug wireframe: pairs of points per box edge.
     pub fn debug_lines(&self, center: Vec3, range: f32, mut line: impl FnMut(Vec3, Vec3)) {
         const EDGES: [(usize, usize); 12] =
@@ -334,6 +351,58 @@ pub fn ray_box(b: &BoxCollider, origin: Vec3, dir: Vec3, max_t: f32, radius: f32
         return None; // origin inside the box
     }
     Some((tmin, b.dir_to_world(n_local)))
+}
+
+/// Ray against a sphere. Returns the entry distance (0 if the origin is inside).
+pub fn ray_sphere(origin: Vec3, dir: Vec3, center: Vec3, radius: f32, max_t: f32) -> Option<f32> {
+    let m = origin - center;
+    let b = m.dot(dir);
+    let c = m.length_squared() - radius * radius;
+    if c > 0.0 && b > 0.0 {
+        return None;
+    }
+    let disc = b * b - c;
+    if disc < 0.0 {
+        return None;
+    }
+    let t = (-b - disc.sqrt()).max(0.0);
+    (t <= max_t).then_some(t)
+}
+
+/// Ray against a capsule (segment `a`–`b`, `radius`); `dir` must be normalised.
+/// Used for character hit boxes: torso, head and limbs as a handful of capsules.
+pub fn ray_capsule(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3, radius: f32, max_t: f32) -> Option<f32> {
+    let ab = b - a;
+    let ao = origin - a;
+    let ab2 = ab.length_squared();
+    if ab2 < 1e-10 {
+        return ray_sphere(origin, dir, a, radius, max_t);
+    }
+    // Infinite cylinder part.
+    let abd = ab.dot(dir);
+    let abo = ab.dot(ao);
+    let qa = ab2 - abd * abd;
+    let qb = ab2 * ao.dot(dir) - abo * abd;
+    let qc = ab2 * ao.length_squared() - abo * abo - radius * radius * ab2;
+    let mut best: Option<f32> = None;
+    if qa.abs() > 1e-10 {
+        let h = qb * qb - qa * qc;
+        if h >= 0.0 {
+            let t = (-qb - h.sqrt()) / qa;
+            let y = abo + t * abd;
+            if y > 0.0 && y < ab2 && t >= 0.0 && t <= max_t {
+                best = Some(t);
+            }
+        }
+    }
+    // Caps.
+    for c in [a, b] {
+        if let Some(t) = ray_sphere(origin, dir, c, radius, max_t)
+            && best.is_none_or(|bt| t < bt) {
+                best = Some(t);
+            }
+    }
+    best
 }
 
 /// Kinematic capsule (treated as an upright cylinder against the yaw-box world).
@@ -454,6 +523,27 @@ mod tests {
             peak = peak.max(c.position.y);
         }
         assert!(peak > 0.5 && c.grounded && c.position.y == 0.0);
+    }
+
+    #[test]
+    fn capsule_and_sphere_hits() {
+        let t = ray_capsule(Vec3::new(-5.0, 1.0, 0.0), Vec3::X, Vec3::ZERO, Vec3::new(0.0, 2.0, 0.0), 0.5, 100.0).unwrap();
+        assert!((t - 4.5).abs() < 1e-4, "{t}");
+        // Above the segment: hits the upper cap.
+        let t = ray_capsule(Vec3::new(-5.0, 2.3, 0.0), Vec3::X, Vec3::ZERO, Vec3::new(0.0, 2.0, 0.0), 0.5, 100.0).unwrap();
+        assert!((t - (5.0 - 0.4)).abs() < 1e-3, "{t}");
+        assert!(ray_capsule(Vec3::new(-5.0, 3.0, 0.0), Vec3::X, Vec3::ZERO, Vec3::new(0.0, 2.0, 0.0), 0.5, 100.0).is_none());
+        assert!(ray_sphere(Vec3::new(0.0, 0.0, -3.0), Vec3::Z, Vec3::ZERO, 1.0, 1.5).is_none());
+        assert_eq!(ray_sphere(Vec3::ZERO, Vec3::Z, Vec3::ZERO, 1.0, 5.0), Some(0.0));
+    }
+
+    #[test]
+    fn crouch_headroom() {
+        let mut w = PhysicsWorld::new();
+        w.add_box(BoxCollider::from_min_max(Vec3::new(-2.0, 1.3, -2.0), Vec3::new(2.0, 1.6, 2.0)));
+        assert!(w.cylinder_blocked(Vec3::ZERO, 0.3, 0.4, 1.8));
+        assert!(!w.cylinder_blocked(Vec3::ZERO, 0.3, 0.4, 1.2));
+        assert!(!w.cylinder_blocked(Vec3::new(5.0, 0.0, 0.0), 0.3, 0.4, 1.8));
     }
 
     #[test]

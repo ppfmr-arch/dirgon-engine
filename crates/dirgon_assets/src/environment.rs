@@ -224,6 +224,20 @@ impl EnvironmentData {
         Ok(self)
     }
 
+    /// Replace the background with in-memory linear RGB (e.g. a procedurally generated sky at a
+    /// higher resolution than the lighting map). Values are clamped to the f16 range.
+    pub fn with_sky_rgb(mut self, w: u32, h: u32, px: &[[f32; 3]]) -> Self {
+        assert_eq!(px.len(), (w * h) as usize, "sky size mismatch");
+        let mut out = Vec::with_capacity(px.len() * 4);
+        for p in px {
+            out.extend_from_slice(&[f16::from_f32(p[0].min(65000.0)), f16::from_f32(p[1].min(65000.0)), f16::from_f32(p[2].min(65000.0)), f16::ONE]);
+        }
+        self.sky = out;
+        self.sky_width = w;
+        self.sky_height = h;
+        self
+    }
+
     /// A procedural fallback (gradient sky + sun) when no HDR file is present.
     pub fn procedural() -> Self {
         let (w, h) = (256u32, 128u32);

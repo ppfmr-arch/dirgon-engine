@@ -17,6 +17,8 @@ struct Frame {
     env_params: vec4<f32>,      // x: env mip count, y: env texel angle, z: sky intensity, w: exposure
     screen: vec4<f32>,          // w, h, 1/w, 1/h
     sh: array<vec4<f32>, 9>,    // irradiance / PI
+    light_info: vec4<f32>,      // x: point light count
+    lights: array<vec4<f32>, 32>, // per light: (position, range), (colour * intensity, 0)
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -70,4 +72,11 @@ fn apply_fog(color: vec3<f32>, world_pos: vec3<f32>, dist_override: f32) -> vec3
 
 fn interleaved_gradient_noise(p: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+// Smooth windowed inverse-square falloff (Karis 2013); zero at `range`.
+fn point_light_falloff(d2: f32, range: f32) -> f32 {
+    let x = d2 / (range * range);
+    let w = clamp(1.0 - x * x, 0.0, 1.0);
+    return w * w / max(d2, 0.01);
 }

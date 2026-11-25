@@ -85,7 +85,16 @@ fn fs_particle(in: POut) -> @location(0) vec4<f32> {
     // Smoke: soft noisy puff, lit by sky + sun.
     let n = vnoise(in.uv * 2.5 + vec2<f32>(in.seed * 13.0, in.seed * 7.0)) * 0.6 + vnoise(in.uv * 6.0 + in.seed * 3.0) * 0.4;
     let a = smoothstep(1.0, 0.2, r + (n - 0.5) * 0.6) * in.color.a;
-    let light = sh_irradiance(vec3<f32>(0.0, 1.0, 0.0)) * frame.sun_color.w + frame.sun_color.rgb * 0.25 / PI;
+    var light = sh_irradiance(vec3<f32>(0.0, 1.0, 0.0)) * frame.sun_color.w + frame.sun_color.rgb * 0.25 / PI;
+    let n_lights = u32(frame.light_info.x);
+    for (var li = 0u; li < n_lights; li++) {
+        let lp = frame.lights[li * 2u];
+        let d = lp.xyz - in.world;
+        let d2 = dot(d, d);
+        if (d2 < lp.w * lp.w) {
+            light += frame.lights[li * 2u + 1u].rgb * point_light_falloff(d2, lp.w) * (0.5 / PI);
+        }
+    }
     var col = in.color.rgb * light;
     col = apply_fog(col, in.world, 0.0);
     return vec4<f32>(col, a);
