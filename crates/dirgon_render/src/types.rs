@@ -39,6 +39,12 @@ pub struct MaterialUniform {
     pub params: [f32; 4],
     pub uv_transform: [f32; 4],
     pub flags: [u32; 4],
+    /// Toon shade rgb, band threshold.
+    pub toon: [f32; 4],
+    /// Band softness, rim strength, toon enabled (1/0), unused.
+    pub toon_params: [f32; 4],
+    /// Outline colour rgb, width in pixels at 1080p.
+    pub outline: [f32; 4],
 }
 
 #[repr(C)]

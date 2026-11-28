@@ -1,6 +1,6 @@
 //! GPU resource stores: textures, meshes, materials and models.
 
-use dirgon_assets::{Aabb, AlphaMode, MaterialData, ModelData, PrimitiveData, TexKind, TextureData};
+use dirgon_assets::{Aabb, AlphaMode, MaterialData, ModelData, PrimitiveData, TexKind, TextureData, Toon};
 use glam::Mat4;
 use wgpu::util::DeviceExt;
 
@@ -36,6 +36,8 @@ pub struct GpuMaterial {
     pub buffer: wgpu::Buffer,
     pub alpha: AlphaMode,
     pub double_sided: bool,
+    /// Drawn again as an inverted hull (outline width > 0, opaque).
+    pub outline: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +77,11 @@ pub struct MaterialDesc {
     pub double_sided: bool,
     pub uv_scale: [f32; 2],
     pub uv_offset: [f32; 2],
+    /// See `MaterialData::toon` and the outline fields there.
+    pub toon: Option<Toon>,
+    pub outline_width: f32,
+    pub outline_color: [f32; 3],
+    pub outline_tex: Option<TextureId>,
 }
 
 impl Default for MaterialDesc {
@@ -95,6 +102,10 @@ impl Default for MaterialDesc {
             double_sided: false,
             uv_scale: [1.0; 2],
             uv_offset: [0.0; 2],
+            toon: None,
+            outline_width: 0.0,
+            outline_color: [1.0; 3],
+            outline_tex: None,
         }
     }
 }
@@ -154,10 +165,12 @@ pub fn material_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             tex(5),
             wgpu::BindGroupLayoutEntry {
                 binding: 6,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                // The outline vertex shader reads its width mask too.
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ..tex(7) },
         ],
     })
 }
@@ -347,9 +360,16 @@ impl Resources {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view(d.occlusion_tex, self.white_linear)) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(view(d.emissive_tex, self.white_srgb)) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.material_sampler) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(view(d.outline_tex, self.white_srgb)) },
             ],
         });
-        self.materials.push(GpuMaterial { bind_group, buffer: buf, alpha: d.alpha_mode, double_sided: d.double_sided });
+        self.materials.push(GpuMaterial {
+            bind_group,
+            buffer: buf,
+            alpha: d.alpha_mode,
+            double_sided: d.double_sided,
+            outline: has_outline(d),
+        });
         self.descs.push(d.clone());
         MaterialId(self.materials.len() as u32 - 1)
     }
@@ -360,6 +380,7 @@ impl Resources {
         queue.write_buffer(&m.buffer, 0, bytemuck::bytes_of(&material_uniform(d)));
         m.alpha = d.alpha_mode;
         m.double_sided = d.double_sided;
+        m.outline = has_outline(d);
         let keep = &self.descs[id.0 as usize];
         let mut nd = d.clone();
         nd.base_color_tex = keep.base_color_tex;
@@ -367,6 +388,7 @@ impl Resources {
         nd.normal_tex = keep.normal_tex;
         nd.occlusion_tex = keep.occlusion_tex;
         nd.emissive_tex = keep.emissive_tex;
+        nd.outline_tex = keep.outline_tex;
         self.descs[id.0 as usize] = nd;
     }
 
@@ -479,7 +501,15 @@ pub fn material_desc_from_data(m: &MaterialData, tex_ids: &[TextureId]) -> Mater
         double_sided: m.double_sided,
         uv_scale,
         uv_offset,
+        toon: m.toon,
+        outline_width: m.outline_width,
+        outline_color: m.outline_color,
+        outline_tex: t(&m.outline_tex),
     }
+}
+
+fn has_outline(d: &MaterialDesc) -> bool {
+    d.outline_width > 0.0 && matches!(d.alpha_mode, AlphaMode::Opaque)
 }
 
 fn material_uniform(d: &MaterialDesc) -> MaterialUniform {
@@ -488,11 +518,15 @@ fn material_uniform(d: &MaterialDesc) -> MaterialUniform {
         AlphaMode::Mask(c) => (1, c),
         AlphaMode::Blend => (2, 0.0),
     };
+    let toon = d.toon.unwrap_or_default();
     MaterialUniform {
         base_color: d.base_color,
         emissive: [d.emissive[0], d.emissive[1], d.emissive[2], d.normal_scale],
         params: [d.metallic, d.roughness, d.occlusion_strength, cutoff],
         uv_transform: [d.uv_scale[0], d.uv_scale[1], d.uv_offset[0], d.uv_offset[1]],
         flags: [mode, d.double_sided as u32, 0, 0],
+        toon: [toon.shade[0], toon.shade[1], toon.shade[2], toon.threshold],
+        toon_params: [toon.softness, toon.rim, d.toon.is_some() as u32 as f32, 0.0],
+        outline: [d.outline_color[0], d.outline_color[1], d.outline_color[2], d.outline_width],
     }
 }

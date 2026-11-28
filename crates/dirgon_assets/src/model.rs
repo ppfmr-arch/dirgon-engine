@@ -97,6 +97,31 @@ pub struct MaterialData {
     pub emissive_tex: Option<TexRef>,
     pub alpha_mode: AlphaMode,
     pub double_sided: bool,
+    /// Cel shading instead of PBR lighting.
+    pub toon: Option<Toon>,
+    /// Inverted-hull outline width in pixels at 1080p (0 = none, opaque materials only).
+    pub outline_width: f32,
+    pub outline_color: [f32; 3],
+    /// rgb multiplies `outline_color`, alpha scales the width; sampled with the base UVs.
+    pub outline_tex: Option<TexRef>,
+}
+
+/// Cel shading: a lit band with a soft edge over a tinted shade, no specular.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Toon {
+    /// Multiplier for the ambient-only side.
+    pub shade: [f32; 3],
+    /// N·L where the lit band is half on, and the half width of its edge.
+    pub threshold: f32,
+    pub softness: f32,
+    /// Fresnel rim strength.
+    pub rim: f32,
+}
+
+impl Default for Toon {
+    fn default() -> Self {
+        Self { shade: [0.75; 3], threshold: 0.0, softness: 0.05, rim: 0.0 }
+    }
 }
 
 impl Default for MaterialData {
@@ -116,6 +141,10 @@ impl Default for MaterialData {
             emissive_tex: None,
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
+            toon: None,
+            outline_width: 0.0,
+            outline_color: [1.0; 3],
+            outline_tex: None,
         }
     }
 }
@@ -357,6 +386,7 @@ fn load_gltf(path: &Path) -> Result<ModelData> {
                     gltf::material::AlphaMode::Blend => AlphaMode::Blend,
                 },
                 double_sided: m.double_sided(),
+                ..Default::default()
             }
         })
         .collect();

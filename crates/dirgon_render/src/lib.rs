@@ -225,6 +225,37 @@ impl PipeKey {
     }
 }
 
+/// Outline hulls: after the opaque batches, before the sky and blended ones.
+fn draw_outlines(
+    pass: &mut wgpu::RenderPass<'_>,
+    list: &[Batch],
+    base: u32,
+    pipes: &[wgpu::RenderPipeline],
+    res: &Resources,
+    stats: &mut RenderStats,
+) {
+    let mut i = 0;
+    while i < list.len() {
+        let b = &list[i];
+        let mut j = i + 1;
+        while j < list.len() && list[j].key == b.key {
+            j += 1;
+        }
+        pass.set_pipeline(&pipes[b.pipe]);
+        pass.set_bind_group(1, &res.materials[b.material.0 as usize].bind_group, &[]);
+        let mesh = &res.meshes[b.mesh.0 as usize];
+        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+        if let Some(s) = &mesh.skin {
+            pass.set_vertex_buffer(2, s.slice(..));
+        }
+        pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+        let (first, count, _) = mesh.lods[b.lod as usize];
+        pass.draw_indexed(first..first + count, 0, base + i as u32..base + j as u32);
+        stats.draw_calls += 1;
+        i = j;
+    }
+}
+
 struct Environment {
     env_view: wgpu::TextureView,
     sky_view: wgpu::TextureView,
@@ -298,6 +329,7 @@ pub struct Renderer {
     environment: Environment,
 
     main_pipelines: Vec<wgpu::RenderPipeline>,
+    outline_pipelines: Vec<wgpu::RenderPipeline>, // [static, skinned]
     shadow_pipelines: Vec<wgpu::RenderPipeline>, // [static opaque, static mask, skinned opaque, skinned mask]
     sky_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
@@ -316,6 +348,7 @@ pub struct Renderer {
     pending_screenshot: Option<std::path::PathBuf>,
     pub stats: RenderStats,
     batches: Vec<Batch>,
+    outline_batches: Vec<Batch>,
     overlay_batches: Vec<Batch>,
     shadow_batches: Vec<Vec<Batch>>,
     instance_data: Vec<InstanceRaw>,
@@ -626,6 +659,50 @@ impl Renderer {
                 }
             }
         }
+        // Inverted hull: only the extruded back faces survive front culling.
+        let outline_pipelines: Vec<wgpu::RenderPipeline> = [false, true]
+            .into_iter()
+            .map(|skinned| {
+                let buffers_static = [Some(vertex_layout()), Some(instance_layout())];
+                let buffers_skinned = [Some(vertex_layout()), Some(instance_layout()), Some(skin_layout())];
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("outline"),
+                    layout: Some(&main_layout),
+                    vertex: wgpu::VertexState {
+                        module: &main_module,
+                        entry_point: Some(if skinned { "vs_outline_skinned" } else { "vs_outline_static" }),
+                        compilation_options: Default::default(),
+                        buffers: if skinned { &buffers_skinned } else { &buffers_static },
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: Some(wgpu::Face::Front),
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: wgpu::MultisampleState { count: msaa, mask: !0, alpha_to_coverage_enabled: false },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &main_module,
+                        entry_point: Some("fs_outline"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: HDR_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            })
+            .collect();
 
         let shadow_opaque_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shadow opaque"),
@@ -850,6 +927,7 @@ impl Renderer {
             post_sampler,
             environment,
             main_pipelines,
+            outline_pipelines,
             shadow_pipelines,
             sky_pipeline,
             line_pipeline,
@@ -867,6 +945,7 @@ impl Renderer {
             pending_screenshot: None,
             stats: RenderStats::default(),
             batches: Vec::new(),
+            outline_batches: Vec::new(),
             overlay_batches: Vec::new(),
             shadow_batches: (0..CASCADES).map(|_| Vec::new()).collect(),
             instance_data: Vec::new(),
@@ -1214,6 +1293,7 @@ impl Renderer {
         // ---- build batches ----
         let mut stats = RenderStats::default();
         self.batches.clear();
+        self.outline_batches.clear();
         for b in &mut self.shadow_batches {
             b.clear();
         }
@@ -1275,6 +1355,18 @@ impl Renderer {
                         instance,
                         depth,
                     });
+                    if mat.outline && alpha == 0 {
+                        let pipe = part.skinned as usize;
+                        self.outline_batches.push(Batch {
+                            key: ((pipe as u64) << 48) | mat_bits | mesh_bits | lod as u64,
+                            pipe,
+                            material: part.material,
+                            mesh: part.mesh,
+                            lod,
+                            instance,
+                            depth,
+                        });
+                    }
                 } else {
                     stats.culled += 1;
                 }
@@ -1357,12 +1449,15 @@ impl Renderer {
         for b in &mut self.shadow_batches {
             b.sort_unstable_by_key(|x| x.key);
         }
+        self.outline_batches.sort_unstable_by_key(|x| x.key);
 
         // ---- instance data (main first, then cascades) ----
         self.instance_data.clear();
         self.instance_data.extend(self.batches.iter().map(|b| b.instance));
         let overlay_base = self.instance_data.len() as u32;
         self.instance_data.extend(self.overlay_batches.iter().map(|b| b.instance));
+        let outline_base = self.instance_data.len() as u32;
+        self.instance_data.extend(self.outline_batches.iter().map(|b| b.instance));
         let mut shadow_base = [0u32; CASCADES];
         for c in 0..CASCADES {
             shadow_base[c] = self.instance_data.len() as u32;
@@ -1579,6 +1674,8 @@ impl Renderer {
                 let b = &list[i];
                 let is_blend = b.pipe % 6 / 2 == 2;
                 if is_blend && !sky_drawn {
+                    draw_outlines(&mut pass, &self.outline_batches, outline_base, &self.outline_pipelines, &self.res, &mut stats);
+                    cur_mat = u32::MAX;
                     pass.set_pipeline(&self.sky_pipeline);
                     pass.draw(0..3, 0..1);
                     sky_drawn = true;
@@ -1612,6 +1709,7 @@ impl Renderer {
                 i = j;
             }
             if !sky_drawn {
+                draw_outlines(&mut pass, &self.outline_batches, outline_base, &self.outline_pipelines, &self.res, &mut stats);
                 pass.set_pipeline(&self.sky_pipeline);
                 pass.draw(0..3, 0..1);
             }

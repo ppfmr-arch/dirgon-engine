@@ -7,6 +7,9 @@ struct Material {
     params: vec4<f32>,        // metallic, roughness, occlusion strength, alpha cutoff
     uv_transform: vec4<f32>,  // scale.xy, offset.zw
     flags: vec4<u32>,         // x: alpha mode (0 opaque, 1 mask, 2 blend), y: double sided
+    toon: vec4<f32>,          // shade rgb, band threshold
+    toon_params: vec4<f32>,   // band softness, rim, enabled
+    outline: vec4<f32>,       // colour rgb, width in pixels at 1080p
 };
 
 @group(1) @binding(0) var<uniform> material: Material;
@@ -16,6 +19,7 @@ struct Material {
 @group(1) @binding(4) var occ_tex: texture_2d<f32>;
 @group(1) @binding(5) var emissive_tex: texture_2d<f32>;
 @group(1) @binding(6) var mat_sampler: sampler;
+@group(1) @binding(7) var outline_tex: texture_2d<f32>;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -83,6 +87,66 @@ fn vs_skinned(v: VertexIn, inst: InstanceIn, s: SkinIn) -> VsOut {
     let p = (skin * vec4<f32>(v.position, 1.0)).xyz;
     let n = (skin * vec4<f32>(v.normal, 0.0)).xyz;
     return finish_vertex(model, p, n, v.uv);
+}
+
+// ---- inverted-hull outline ----------------------------------------------------------------
+struct OutlineOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+};
+
+// Pushes the back faces out along the normal by a constant screen width; the
+// outline texture's alpha scales it (0 = no line, e.g. inside the face).
+fn outline_vertex(model: mat4x4<f32>, pos: vec3<f32>, nrm: vec3<f32>, uv: vec2<f32>) -> OutlineOut {
+    let world = model * vec4<f32>(pos, 1.0);
+    var clip = frame.view_proj * world;
+    let n_clip = (frame.view_proj * vec4<f32>(normal_matrix(model) * nrm, 0.0)).xy;
+    let tuv = uv * material.uv_transform.xy + material.uv_transform.zw;
+    let mask = textureSampleLevel(outline_tex, mat_sampler, tuv, 0.0).a;
+    let px = material.outline.w * mask * frame.screen.y / 1080.0;
+    let len = length(n_clip);
+    if (len > 1e-6) {
+        clip = vec4<f32>(clip.xy + n_clip / len * px * 2.0 * frame.screen.zw * clip.w, clip.zw);
+    }
+    var out: OutlineOut;
+    out.clip = clip;
+    out.world_pos = world.xyz;
+    out.uv = tuv;
+    return out;
+}
+
+@vertex
+fn vs_outline_static(v: VertexIn, inst: InstanceIn) -> OutlineOut {
+    let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
+    return outline_vertex(model, v.position, v.normal, v.uv);
+}
+
+@vertex
+fn vs_outline_skinned(v: VertexIn, inst: InstanceIn, s: SkinIn) -> OutlineOut {
+    let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
+    let skin = skin_matrix(inst.extra.x, s);
+    let p = (skin * vec4<f32>(v.position, 1.0)).xyz;
+    let n = (skin * vec4<f32>(v.normal, 0.0)).xyz;
+    return outline_vertex(model, p, n, v.uv);
+}
+
+@fragment
+fn fs_outline(in: OutlineOut) -> @location(0) vec4<f32> {
+    let s = textureSample(outline_tex, mat_sampler, in.uv);
+    if (s.a <= 0.0) { discard; }
+    return vec4<f32>(apply_fog(material.outline.rgb * s.rgb, in.world_pos, 0.0), 1.0);
+}
+
+// ---- cel shading --------------------------------------------------------------------------
+// Same luminance, only `amount` of the light's own hue.
+fn keep_hue(c: vec3<f32>, amount: f32) -> vec3<f32> {
+    return mix(vec3<f32>(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722))), c, amount);
+}
+
+fn toon_band(nol: f32) -> f32 {
+    let s = max(material.toon_params.x, 1e-3);
+    return smoothstep(material.toon.w - s, material.toon.w + s, nol);
 }
 
 // ---- BRDF -----------------------------------------------------------------------------------
@@ -202,6 +266,32 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let diffuse_color = albedo * (1.0 - metallic);
     let a = roughness * roughness;
+
+    if (material.toon_params.z > 0.5) {
+        // Bands follow the smooth mesh normal: normal-map seams would become hard lines.
+        let geo = normalize(in.normal) * select(-1.0, 1.0, front);
+        var direct = frame.sun_color.rgb * toon_band(dot(geo, frame.sun_dir.xyz))
+            * shadow_factor(in.world_pos, geo, in.view_depth, in.clip.xy);
+        let n_pl = u32(frame.light_info.x);
+        for (var li = 0u; li < n_pl; li++) {
+            let lp = frame.lights[li * 2u];
+            let to_l = lp.xyz - in.world_pos;
+            let d2 = dot(to_l, to_l);
+            if (d2 >= lp.w * lp.w) { continue; }
+            let band = toon_band(dot(geo, to_l * inverseSqrt(max(d2, 1e-6))));
+            direct += frame.lights[li * 2u + 1u].rgb * band * point_light_falloff(d2, lp.w);
+        }
+        // Mostly flat, mostly neutral light keeps the shade one tone and the
+        // albedo's hue, as in cel art (a blue sky or a warm lamp would tint skin and cloth).
+        let sky = mix(frame.sh[0].rgb * 0.282095, sh_irradiance(geo), 0.25);
+        let ambient = keep_hue(sky, 0.3) * frame.sun_color.w;
+        let light = ambient * material.toon.rgb + keep_hue(direct, 0.3) / PI;
+        let rim = pow(1.0 - max(dot(geo, v), 0.0), 4.0) * material.toon_params.y;
+        let toon_color = albedo * light * (1.0 + rim) + material.emissive.rgb * em_s;
+        var toon_out: FsOut;
+        toon_out.color = vec4<f32>(apply_fog(toon_color, in.world_pos, 0.0), alpha);
+        return toon_out;
+    }
 
     // --- sun ---
     let l = frame.sun_dir.xyz;

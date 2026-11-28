@@ -12,5 +12,5 @@ pub mod texture;
 pub use animation::{AnimationClip, Pose, Skeleton};
 pub use environment::EnvironmentData;
 pub use loader::{AssetLoader, LoadResult};
-pub use model::{AlphaMode, Aabb, MaterialData, MeshData, ModelData, NodeData, PrimitiveData, SkinData, TexRef};
+pub use model::{AlphaMode, Aabb, MaterialData, MeshData, ModelData, NodeData, PrimitiveData, SkinData, TexRef, Toon};
 pub use texture::{TexKind, TextureData};
