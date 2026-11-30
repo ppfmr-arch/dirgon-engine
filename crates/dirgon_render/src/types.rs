@@ -60,6 +60,7 @@ pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    pub uv1: [f32; 2],
 }
 
 #[repr(C)]
@@ -120,8 +121,8 @@ pub fn particle_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
-pub const VERTEX_ATTRS: [wgpu::VertexAttribute; 3] =
-    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
+pub const VERTEX_ATTRS: [wgpu::VertexAttribute; 4] =
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 10 => Float32x2];
 pub const INSTANCE_ATTRS: [wgpu::VertexAttribute; 5] =
     wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Uint32x4];
 pub const SKIN_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![8 => Uint16x4, 9 => Float32x4];

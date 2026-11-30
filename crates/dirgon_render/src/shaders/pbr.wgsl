@@ -20,11 +20,14 @@ struct Material {
 @group(1) @binding(5) var emissive_tex: texture_2d<f32>;
 @group(1) @binding(6) var mat_sampler: sampler;
 @group(1) @binding(7) var outline_tex: texture_2d<f32>;
+@group(1) @binding(8) var bake_mul_tex: texture_2d<f32>;
+@group(1) @binding(9) var bake_add_tex: texture_2d<f32>;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(10) uv1: vec2<f32>,
 };
 
 struct InstanceIn {
@@ -46,6 +49,7 @@ struct VsOut {
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) view_depth: f32,
+    @location(4) uv1: vec2<f32>,
 };
 
 fn normal_matrix(m: mat4x4<f32>) -> mat3x3<f32> {
@@ -56,13 +60,14 @@ fn normal_matrix(m: mat4x4<f32>) -> mat3x3<f32> {
     return mat3x3<f32>(cross(b, c) * s, cross(c, a) * s, cross(a, b) * s);
 }
 
-fn finish_vertex(model: mat4x4<f32>, pos: vec3<f32>, nrm: vec3<f32>, uv: vec2<f32>) -> VsOut {
+fn finish_vertex(model: mat4x4<f32>, pos: vec3<f32>, nrm: vec3<f32>, uv: vec2<f32>, uv1: vec2<f32>) -> VsOut {
     let world = model * vec4<f32>(pos, 1.0);
     var out: VsOut;
     out.clip = frame.view_proj * world;
     out.world_pos = world.xyz;
     out.normal = normal_matrix(model) * nrm;
     out.uv = uv;
+    out.uv1 = uv1;
     out.view_depth = -(frame.view * world).z;
     return out;
 }
@@ -70,7 +75,7 @@ fn finish_vertex(model: mat4x4<f32>, pos: vec3<f32>, nrm: vec3<f32>, uv: vec2<f3
 @vertex
 fn vs_static(v: VertexIn, inst: InstanceIn) -> VsOut {
     let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
-    return finish_vertex(model, v.position, v.normal, v.uv);
+    return finish_vertex(model, v.position, v.normal, v.uv, v.uv1);
 }
 
 fn skin_matrix(base: u32, s: SkinIn) -> mat4x4<f32> {
@@ -86,7 +91,7 @@ fn vs_skinned(v: VertexIn, inst: InstanceIn, s: SkinIn) -> VsOut {
     let skin = skin_matrix(inst.extra.x, s);
     let p = (skin * vec4<f32>(v.position, 1.0)).xyz;
     let n = (skin * vec4<f32>(v.normal, 0.0)).xyz;
-    return finish_vertex(model, p, n, v.uv);
+    return finish_vertex(model, p, n, v.uv, v.uv1);
 }
 
 // ---- inverted-hull outline ----------------------------------------------------------------
@@ -238,6 +243,8 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
     let nrm_s = textureSample(normal_tex, mat_sampler, uv).xyz;
     let occ_s = textureSample(occ_tex, mat_sampler, uv).r;
     let em_s = textureSample(emissive_tex, mat_sampler, uv).rgb;
+    let bake_mul = textureSample(bake_mul_tex, mat_sampler, in.uv1).rgb;
+    let bake_add = textureSample(bake_add_tex, mat_sampler, in.uv1).rgb;
 
     let base = base_s * material.base_color;
     var alpha = base.a;
@@ -249,6 +256,18 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
         if (alpha <= 0.0) { discard; }
     } else if (mode == 0u) {
         alpha = 1.0;
+    }
+
+    // Baked light maps (field and attraction shaders BGS0/BGC0/NEC*): the
+    // light is in the textures, so no dynamic lighting on top.
+    if (material.flags.z == 1u) {
+        // The maps hold gamma-space values and the source game multiplies in gamma
+        // space: (base_g × L_g)^2.2 = base_lin × L_g^2.2. Bind them as linear textures.
+        let light = pow(bake_mul + select(vec3<f32>(0.0), bake_add, material.flags.w == 1u), vec3<f32>(2.2));
+        var baked_out: FsOut;
+        let lit = base.rgb * light + material.emissive.rgb * em_s;
+        baked_out.color = vec4<f32>(apply_fog(lit, in.world_pos, 0.0), alpha);
+        return baked_out;
     }
 
     var n = normalize(in.normal);

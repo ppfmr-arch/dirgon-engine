@@ -82,6 +82,9 @@ pub struct MaterialDesc {
     pub outline_width: f32,
     pub outline_color: [f32; 3],
     pub outline_tex: Option<TextureId>,
+    /// See `MaterialData::bake_mul_tex`.
+    pub bake_mul_tex: Option<TextureId>,
+    pub bake_add_tex: Option<TextureId>,
 }
 
 impl Default for MaterialDesc {
@@ -106,6 +109,8 @@ impl Default for MaterialDesc {
             outline_width: 0.0,
             outline_color: [1.0; 3],
             outline_tex: None,
+            bake_mul_tex: None,
+            bake_add_tex: None,
         }
     }
 }
@@ -171,6 +176,8 @@ pub fn material_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 count: None,
             },
             wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ..tex(7) },
+            tex(8),
+            tex(9),
         ],
     })
 }
@@ -271,6 +278,7 @@ impl Resources {
                 position: prim.positions[i],
                 normal: prim.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
                 uv: prim.uvs.get(i).copied().unwrap_or([0.0; 2]),
+                uv1: prim.uvs1.get(i).copied().unwrap_or([0.0; 2]),
             })
             .collect();
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -361,6 +369,8 @@ impl Resources {
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(view(d.emissive_tex, self.white_srgb)) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.material_sampler) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(view(d.outline_tex, self.white_srgb)) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(view(d.bake_mul_tex, self.white_srgb)) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(view(d.bake_add_tex, self.white_srgb)) },
             ],
         });
         self.materials.push(GpuMaterial {
@@ -389,6 +399,8 @@ impl Resources {
         nd.occlusion_tex = keep.occlusion_tex;
         nd.emissive_tex = keep.emissive_tex;
         nd.outline_tex = keep.outline_tex;
+        nd.bake_mul_tex = keep.bake_mul_tex;
+        nd.bake_add_tex = keep.bake_add_tex;
         self.descs[id.0 as usize] = nd;
     }
 
@@ -505,6 +517,8 @@ pub fn material_desc_from_data(m: &MaterialData, tex_ids: &[TextureId]) -> Mater
         outline_width: m.outline_width,
         outline_color: m.outline_color,
         outline_tex: t(&m.outline_tex),
+        bake_mul_tex: t(&m.bake_mul_tex),
+        bake_add_tex: t(&m.bake_add_tex),
     }
 }
 
@@ -524,7 +538,8 @@ fn material_uniform(d: &MaterialDesc) -> MaterialUniform {
         emissive: [d.emissive[0], d.emissive[1], d.emissive[2], d.normal_scale],
         params: [d.metallic, d.roughness, d.occlusion_strength, cutoff],
         uv_transform: [d.uv_scale[0], d.uv_scale[1], d.uv_offset[0], d.uv_offset[1]],
-        flags: [mode, d.double_sided as u32, 0, 0],
+        // z: baked light on UV1, w: the bake has an add layer.
+        flags: [mode, d.double_sided as u32, d.bake_mul_tex.is_some() as u32, d.bake_add_tex.is_some() as u32],
         toon: [toon.shade[0], toon.shade[1], toon.shade[2], toon.threshold],
         toon_params: [toon.softness, toon.rim, d.toon.is_some() as u32 as f32, 0.0],
         outline: [d.outline_color[0], d.outline_color[1], d.outline_color[2], d.outline_width],

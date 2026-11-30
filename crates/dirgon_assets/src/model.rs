@@ -104,6 +104,10 @@ pub struct MaterialData {
     pub outline_color: [f32; 3],
     /// rgb multiplies `outline_color`, alpha scales the width; sampled with the base UVs.
     pub outline_tex: Option<TexRef>,
+    /// Baked lighting on the second UV set: colour = base × (mul + add) in gamma space,
+    /// no dynamic light. Upload these as linear textures (raw gamma values).
+    pub bake_mul_tex: Option<TexRef>,
+    pub bake_add_tex: Option<TexRef>,
 }
 
 /// Cel shading: a lit band with a soft edge over a tinted shade, no specular.
@@ -145,6 +149,8 @@ impl Default for MaterialData {
             outline_width: 0.0,
             outline_color: [1.0; 3],
             outline_tex: None,
+            bake_mul_tex: None,
+            bake_add_tex: None,
         }
     }
 }
@@ -154,6 +160,8 @@ pub struct PrimitiveData {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    /// Second UV set (baked light maps); empty reads as zeros.
+    pub uvs1: Vec<[f32; 2]>,
     /// Empty when the primitive is not skinned.
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
