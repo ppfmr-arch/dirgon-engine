@@ -1,4 +1,4 @@
-//! Dirgon audio: a small software mixer on top of cpal. Sounds are mono PCM; voices can be 2D
+//! Dirgon audio: a small software mixer on top of cpal. Sounds are mono or stereo PCM; voices can be 2D
 //! or positioned in 3D (distance attenuation + stereo pan relative to the listener), pitched,
 //! looped and updated every frame. Sounds come from WAV files or from PCM generated in memory
 //! (procedural sound design). Voices are routed to buses (SFX, music, UI) with their own gain,
@@ -48,17 +48,20 @@ impl Default for Play {
 }
 
 struct Sound {
+    /// Interleaved samples, `channels` (1 or 2) per frame.
     data: Arc<Vec<f32>>,
     rate: f32,
+    channels: usize,
 }
 
 struct Voice {
     id: u64,
     data: Arc<Vec<f32>>,
     rate: f32,
+    channels: usize,
     bus: usize,
     lowpass: f32,
-    lp_state: f32,
+    lp_state: [f32; 2],
     pos: f64,
     step: f64,
     gain_l: f32,
@@ -81,7 +84,9 @@ impl Mixer {
         out.fill(0.0);
         let frames = out.len() / channels;
         for v in &mut self.voices {
-            let n = v.data.len() as f64;
+            let ch = v.channels;
+            let len = v.data.len() / ch;
+            let n = len as f64;
             for f in 0..frames {
                 if v.pos >= n {
                     if v.looped {
@@ -93,22 +98,30 @@ impl Mixer {
                 }
                 let i = v.pos as usize;
                 let t = (v.pos - i as f64) as f32;
-                let a = v.data[i];
-                let b = if i + 1 < v.data.len() { v.data[i + 1] } else if v.looped { v.data[0] } else { 0.0 };
-                let mut s = a + (b - a) * t;
-                if v.lowpass < 1.0 {
-                    v.lp_state += (s - v.lp_state) * v.lowpass;
-                    s = v.lp_state;
+                let next = if i + 1 < len { Some(i + 1) } else if v.looped { Some(0) } else { None };
+                // Left, and right (= left for mono sounds).
+                let mut s = [0.0f32; 2];
+                for (c, out_s) in s.iter_mut().enumerate().take(ch) {
+                    let a = v.data[i * ch + c];
+                    let b = next.map_or(0.0, |j| v.data[j * ch + c]);
+                    *out_s = a + (b - a) * t;
+                    if v.lowpass < 1.0 {
+                        v.lp_state[c] += (*out_s - v.lp_state[c]) * v.lowpass;
+                        *out_s = v.lp_state[c];
+                    }
+                    *out_s *= self.bus_gain[v.bus];
                 }
-                s *= self.bus_gain[v.bus];
+                if ch == 1 {
+                    s[1] = s[0];
+                }
                 // De-zipper gain changes.
                 v.gain_l += (v.target_l - v.gain_l) * 0.002;
                 v.gain_r += (v.target_r - v.gain_r) * 0.002;
                 if channels == 1 {
-                    out[f] += s * (v.gain_l + v.gain_r) * 0.5;
+                    out[f] += (s[0] * v.gain_l + s[1] * v.gain_r) * 0.5;
                 } else {
-                    out[f * channels] += s * v.gain_l;
-                    out[f * channels + 1] += s * v.gain_r;
+                    out[f * channels] += s[0] * v.gain_l;
+                    out[f * channels + 1] += s[1] * v.gain_r;
                 }
                 v.pos += v.step;
             }
@@ -204,19 +217,29 @@ impl Audio {
             }
             hound::SampleFormat::Float => r.samples::<f32>().map(|s| s.unwrap_or(0.0)).collect(),
         };
-        let mono: Vec<f32> = samples.chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32).collect();
-        self.sounds.insert(name.to_string(), Sound { data: Arc::new(mono), rate: spec.sample_rate as f32 });
+        let data: Vec<f32> = if ch == 2 { samples } else { samples.chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32).collect() };
+        self.sounds.insert(name.to_string(), Sound { data: Arc::new(data), rate: spec.sample_rate as f32, channels: if ch == 2 { 2 } else { 1 } });
         Ok(())
     }
 
     /// Register mono PCM samples (-1..1) generated or decoded by the game under `name`.
     pub fn load_pcm(&mut self, name: &str, samples: Vec<f32>, sample_rate: u32) {
-        self.sounds.insert(name.to_string(), Sound { data: Arc::new(samples), rate: sample_rate as f32 });
+        self.load_pcm_channels(name, samples, 1, sample_rate);
+    }
+
+    /// Register interleaved PCM (-1..1): stereo stays stereo, more channels are averaged to mono.
+    pub fn load_pcm_channels(&mut self, name: &str, samples: Vec<f32>, channels: usize, sample_rate: u32) {
+        let (data, channels) = match channels {
+            0 | 1 => (samples, 1),
+            2 => (samples, 2),
+            n => (samples.chunks(n).map(|c| c.iter().sum::<f32>() / n as f32).collect(), 1),
+        };
+        self.sounds.insert(name.to_string(), Sound { data: Arc::new(data), rate: sample_rate as f32, channels });
     }
 
     /// Duration of a loaded sound in seconds.
     pub fn duration(&self, name: &str) -> Option<f32> {
-        self.sounds.get(name).map(|s| s.data.len() as f32 / s.rate)
+        self.sounds.get(name).map(|s| (s.data.len() / s.channels) as f32 / s.rate)
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -257,9 +280,10 @@ impl Audio {
             id,
             data: s.data.clone(),
             rate: s.rate,
+            channels: s.channels,
             bus: p.bus as usize,
             lowpass: p.lowpass.clamp(0.001, 1.0),
-            lp_state: 0.0,
+            lp_state: [0.0; 2],
             pos: 0.0,
             step: (s.rate / self.out_rate * p.pitch) as f64,
             gain_l: l,
@@ -359,9 +383,10 @@ mod tests {
             id: 1,
             data: data.clone(),
             rate: 48000.0,
+            channels: 1,
             bus,
             lowpass,
-            lp_state: 0.0,
+            lp_state: [0.0; 2],
             pos: 0.0,
             step: 1.0,
             gain_l: 1.0,
@@ -378,6 +403,21 @@ mod tests {
         let mut m = Mixer { voices: vec![mk(0, 0.1)], master: 1.0, bus_gain: [1.0; BUSES] };
         m.render(&mut out, 2);
         assert!(out[0] < out[14] && out[14] < 1.0, "low-pass ramps up: {:?}", out);
+    }
+
+    #[test]
+    fn stereo_voice_keeps_its_sides() {
+        // Left channel 1.0, right channel -1.0.
+        let data = Arc::new([1.0f32, -1.0].repeat(32));
+        let v = Voice { id: 1, data, rate: 48000.0, channels: 2, bus: 0, lowpass: 1.0, lp_state: [0.0; 2], pos: 0.0, step: 1.0,
+            gain_l: 1.0, gain_r: 1.0, target_l: 1.0, target_r: 1.0, looped: false, done: false };
+        let mut m = Mixer { voices: vec![v], master: 1.0, bus_gain: [1.0; BUSES] };
+        let mut out = vec![0.0; 8];
+        m.render(&mut out, 2);
+        assert!(out[0] > 0.5 && out[1] < -0.5, "{out:?}");
+        let mut a = Audio { sounds: HashMap::new(), mixer: Arc::new(Mutex::new(Mixer::default())), _stream: None, out_rate: 48000.0, next: 1, listener: (Vec3::ZERO, Vec3::X), params: HashMap::new() };
+        a.load_pcm_channels("st", vec![0.0; 96000], 2, 48000);
+        assert_eq!(a.duration("st"), Some(1.0));
     }
 
     #[test]

@@ -164,6 +164,11 @@ struct Runner<G: Game> {
     title_timer: f32,
     fps_frames: u32,
     failed: Option<anyhow::Error>,
+    /// F3 overlay: frame rate of the last half second and its slowest frame (ms).
+    shown_fps: f32,
+    shown_worst_ms: f32,
+    worst_ms: f32,
+    overlay_font_tried: bool,
 }
 
 impl<G: Game> Runner<G> {
@@ -196,6 +201,16 @@ impl<G: Game> Runner<G> {
         let t_update = Instant::now();
         self.game.update(e);
         e.profiler.record("update", t_update.elapsed().as_secs_f64() * 1000.0);
+        if e.debug.enabled {
+            if !self.overlay_font_tried && e.renderer.ui_font_count() == 0 {
+                self.overlay_font_tried = true;
+                match system_mono_font().map(|b| e.renderer.ui_add_font(&b)) {
+                    Some(Ok(_)) => {}
+                    other => log::warn!("debug overlay: no UI font ({:?})", other.map(|r| r.err())),
+                }
+            }
+            debug_overlay(e, self.shown_fps, self.shown_worst_ms, &self.game.status());
+        }
 
         // Scene render system.
         let t_scene = Instant::now();
@@ -252,8 +267,10 @@ impl<G: Game> Runner<G> {
 
         self.fps_frames += 1;
         self.title_timer += raw_dt;
+        self.worst_ms = self.worst_ms.max(raw_dt * 1000.0);
         if self.title_timer >= 0.5 {
             let fps = self.fps_frames as f32 / self.title_timer;
+            (self.shown_fps, self.shown_worst_ms, self.worst_ms) = (fps, self.worst_ms, 0.0);
             let s = e.renderer.stats;
             e.window.set_title(&format!(
                 "{} — {:.0} fps ({:.1} ms) | draws {} inst {} tris {:.1}M | {}",
@@ -273,6 +290,39 @@ impl<G: Game> Runner<G> {
             event_loop.exit();
         }
     }
+}
+
+/// F3 panel: frame rate and time, CPU timings of the last frame, renderer statistics,
+/// clock, camera and the game's `status()`.
+fn debug_overlay(e: &mut Engine, fps: f32, worst_ms: f32, status: &str) {
+    let s = e.renderer.stats;
+    let (w, h) = e.renderer.size();
+    let c = e.camera.position;
+    let cpu = e.profiler.last_frame.iter().map(|(k, v)| format!("{k} {v:.2}")).collect::<Vec<_>>().join("  ");
+    let mut lines = vec![
+        format!("{fps:.0} fps   {:.2} ms   worst {worst_ms:.1} ms", 1000.0 / fps.max(1e-3)),
+        format!("cpu ms   {cpu}   render cpu {:.2}", s.cpu_ms),
+        format!("draws {} (+{} shadow)   inst {}   tris {:.2}M   culled {}", s.draw_calls, s.shadow_draw_calls, s.instances, s.triangles as f64 / 1e6, s.culled),
+        format!("tex {:.0} MB   geo {:.0} MB   {w}x{h}", s.texture_mb, s.geometry_mb),
+        format!("frame {}   t {:.1} s   dt {:.4}   scale {:.2}", e.time.frame, e.time.elapsed, e.time.dt, e.time.time_scale),
+        format!("camera {:.2} {:.2} {:.2}   fov {:.0}", c.x, c.y, c.z, e.camera.fov_y.to_degrees()),
+    ];
+    lines.extend(status.split(['\n', '|']).map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned));
+    let k = (h as f32 / 1080.0).max(0.75);
+    let (size, step) = (17.0 * k, 22.0 * k);
+    e.ui.rect(glam::Vec2::splat(8.0 * k), glam::Vec2::new(720.0 * k, step * lines.len() as f32 + 14.0 * k), 6.0 * k, [0.0, 0.0, 0.0, 0.62]);
+    for (i, l) in lines.iter().enumerate() {
+        let color = if i == 0 { [0.55, 1.0, 0.55, 1.0] } else { [1.0; 4] };
+        e.ui.text(glam::Vec2::new(18.0 * k, 15.0 * k + step * i as f32), size, 0, l.as_str(), color, dirgon_render::Align::Left);
+    }
+}
+
+/// A monospace system font for the overlay when the game loaded none.
+fn system_mono_font() -> Option<Vec<u8>> {
+    let matched = std::process::Command::new("fc-match").args(["--format=%{file}", "monospace"]).output().ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok());
+    matched.into_iter().chain(["C:\\Windows\\Fonts\\consola.ttf".to_owned(), "/System/Library/Fonts/Menlo.ttc".to_owned()])
+        .find_map(|p| std::fs::read(p.trim()).ok())
 }
 
 impl<G: Game> ApplicationHandler for Runner<G> {
@@ -307,7 +357,8 @@ impl<G: Game> ApplicationHandler for Runner<G> {
             time: Time::default(),
             loader: AssetLoader::new(),
             lighting: Lighting::default(),
-            debug: DebugDraw::default(),
+            // DIRGON_DEBUG=1 starts with the F3 overlay on.
+            debug: DebugDraw { enabled: std::env::var_os("DIRGON_DEBUG").is_some_and(|v| v != "0"), ..Default::default() },
             profiler: Profiler::default(),
             scene: Scene::new(),
             camera: Camera::look_at(Vec3::new(0.0, 2.0, 5.0), Vec3::ZERO, 60f32.to_radians()),
@@ -408,7 +459,7 @@ pub fn run<G: Game>(config: AppConfig, game: G) -> Result<()> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut runner =
-        Runner { game, config, engine: None, last_frame: Instant::now(), title_timer: 0.0, fps_frames: 0, failed: None };
+        Runner { game, config, engine: None, last_frame: Instant::now(), title_timer: 0.0, fps_frames: 0, failed: None, shown_fps: 0.0, shown_worst_ms: 0.0, worst_ms: 0.0, overlay_font_tried: false };
     event_loop.run_app(&mut runner)?;
     match runner.failed {
         Some(e) => Err(e),

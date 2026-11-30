@@ -49,6 +49,8 @@ pub struct Profiler {
     last_report: Instant,
     pub report_every_s: f32,
     pub last_summary: String,
+    /// Timings of the last finished frame (shown by the F3 overlay).
+    pub last_frame: BTreeMap<&'static str, f64>,
 }
 
 impl Default for Profiler {
@@ -60,6 +62,7 @@ impl Default for Profiler {
             last_report: Instant::now(),
             report_every_s: 5.0,
             last_summary: String::new(),
+            last_frame: BTreeMap::new(),
         }
     }
 }
@@ -78,6 +81,7 @@ impl Profiler {
 
     /// Returns a summary string when a report period elapsed.
     pub fn end_frame(&mut self) -> Option<String> {
+        self.last_frame = self.current.clone();
         for (k, v) in std::mem::take(&mut self.current) {
             *self.accum.entry(k).or_default() += v;
         }

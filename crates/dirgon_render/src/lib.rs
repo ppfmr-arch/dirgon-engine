@@ -1151,6 +1151,10 @@ impl Renderer {
         self.res.update_material(&self.queue, id, desc);
     }
     /// Register a TTF/OTF font for the UI; returns its id for `UiFrame::text`.
+    pub fn ui_font_count(&self) -> usize {
+        self.ui.font_count()
+    }
+
     pub fn ui_add_font(&mut self, bytes: &[u8]) -> Result<u8> {
         self.ui.add_font(bytes).map_err(|e| anyhow::anyhow!("font: {e}"))
     }

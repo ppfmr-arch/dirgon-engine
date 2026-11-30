@@ -329,6 +329,10 @@ impl UiRenderer {
         }
     }
 
+    pub fn font_count(&self) -> usize {
+        self.atlas.fonts.len()
+    }
+
     pub fn add_font(&mut self, bytes: &[u8]) -> Result<u8, String> {
         let f = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).map_err(|e| e.to_string())?;
         self.atlas.fonts.push(f);
