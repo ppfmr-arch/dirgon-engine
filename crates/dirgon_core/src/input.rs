@@ -61,6 +61,10 @@ impl Input {
     pub fn text_input(&self) -> &str {
         &self.text
     }
+    /// Any key or mouse button went down this frame ("press any key").
+    pub fn any_pressed(&self) -> bool {
+        !self.pressed.is_empty() || !self.mouse_pressed.is_empty()
+    }
     /// -1..1 axis from two keys.
     pub fn axis(&self, neg: KeyCode, pos: KeyCode) -> f32 {
         (self.key(pos) as i32 - self.key(neg) as i32) as f32

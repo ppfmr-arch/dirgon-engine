@@ -7,7 +7,7 @@ use std::time::Instant;
 use anyhow::Result;
 use dirgon_assets::AssetLoader;
 use dirgon_core::{Input, KeyCode, Time, Transform};
-use dirgon_render::{Camera, DrawInstance, FrameInput, Lighting, ModelId, PointLight, Renderer, RendererSettings, UiFrame};
+use dirgon_render::{Camera, DrawInstance, FrameInput, Lighting, ModelId, PointLight, Renderer, RendererSettings, UiBlend, UiFrame};
 use glam::{Mat4, Vec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -17,6 +17,7 @@ use winit::keyboard::PhysicalKey;
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::debug::{DebugDraw, Profiler};
+use crate::intro::{GAME_FADE, Intro, Step};
 use crate::scene::{MeshRenderer, Scene};
 
 #[derive(Clone, Debug)]
@@ -35,6 +36,10 @@ pub struct AppConfig {
     pub auto_cursor: bool,
     /// Start in borderless fullscreen.
     pub fullscreen: bool,
+    /// Play the engine intro ("DIRGON ENGINE", ~4.5 s, any key skips) before the game starts;
+    /// `Game::init` runs while the finished logo is on screen. Never played in deterministic runs
+    /// (`exit_after_frames`) or with `DIRGON_NO_INTRO=1`.
+    pub intro: bool,
 }
 
 impl Default for AppConfig {
@@ -49,6 +54,7 @@ impl Default for AppConfig {
             fixed_dt: None,
             auto_cursor: true,
             fullscreen: false,
+            intro: true,
         }
     }
 }
@@ -169,10 +175,90 @@ struct Runner<G: Game> {
     shown_worst_ms: f32,
     worst_ms: f32,
     overlay_font_tried: bool,
+    /// Engine intro while it plays; the game is initialised at its `Step::Load`.
+    intro: Option<Intro>,
+    /// Seconds left of the fade from black into the game after the intro.
+    game_fade: f32,
 }
 
 impl<G: Game> Runner<G> {
+    /// Run `Game::init`; on failure stores the error and shuts down.
+    fn init_game(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let Some(e) = self.engine.as_mut() else { return false };
+        let t = Instant::now();
+        if let Err(err) = self.game.init(e) {
+            self.failed = Some(err.context("game init"));
+            self.engine = None;
+            self.intro = None;
+            event_loop.exit();
+            return false;
+        }
+        log::info!("game initialised in {:.2} s", t.elapsed().as_secs_f32());
+        true
+    }
+
+    /// The game takes over the window: grab the mouse if the engine manages it.
+    fn start_game(&mut self) {
+        if let Some(e) = self.engine.as_mut()
+            && e.auto_cursor
+        {
+            e.set_cursor_captured(true);
+        }
+        self.last_frame = Instant::now();
+    }
+
+    fn intro_frame(&mut self, event_loop: &ActiveEventLoop) {
+        let (Some(e), Some(intro)) = (self.engine.as_mut(), self.intro.as_mut()) else { return };
+        let now = Instant::now();
+        // Clamped so a hitch (or the blocking game init) never jumps over part of the animation.
+        let dt = now.duration_since(self.last_frame).as_secs_f32().min(1.0 / 30.0);
+        self.last_frame = now;
+        if e.input.any_pressed() {
+            intro.skip();
+        }
+        if e.input.key_pressed(KeyCode::F12) {
+            e.screenshot(screenshot_name());
+        }
+        let step = intro.frame(dt, e.renderer.size(), &mut e.ui);
+        let input = FrameInput {
+            camera: e.camera,
+            draws: &[],
+            overlay: &[],
+            overlay_particles: &[],
+            overlay_fov: e.overlay_fov,
+            lights: &[],
+            joint_palette: &[],
+            lines: &[],
+            lighting: &e.lighting,
+            time: 0.0,
+            ui: &e.ui,
+            particles: &[],
+        };
+        if let Err(err) = e.renderer.render(&input) {
+            log::error!("render error: {err:#}");
+        }
+        e.ui.clear();
+        e.input.end_frame();
+        match step {
+            Step::Play => {}
+            Step::Load => {
+                if self.init_game(event_loop) {
+                    self.last_frame = Instant::now();
+                }
+            }
+            Step::Done => {
+                self.intro = None;
+                self.game_fade = GAME_FADE;
+                self.start_game();
+            }
+        }
+    }
+
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        if self.intro.is_some() {
+            self.intro_frame(event_loop);
+            return;
+        }
         let Some(e) = self.engine.as_mut() else { return };
         let now = Instant::now();
         let raw_dt = now.duration_since(self.last_frame).as_secs_f32();
@@ -187,9 +273,7 @@ impl<G: Game> Runner<G> {
             e.debug.enabled = !e.debug.enabled;
         }
         if e.input.key_pressed(KeyCode::F12) {
-            let _ = std::fs::create_dir_all("screenshots");
-            let name = format!("screenshots/dirgon_{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
-            e.screenshot(name);
+            e.screenshot(screenshot_name());
         }
         let frame_no = e.time.frame;
         for (f, path) in &e.config.screenshots {
@@ -210,6 +294,13 @@ impl<G: Game> Runner<G> {
                 }
             }
             debug_overlay(e, self.shown_fps, self.shown_worst_ms, &self.game.status());
+        }
+        if self.game_fade > 0.0 {
+            let (w, h) = e.renderer.size();
+            let a = (self.game_fade / GAME_FADE).clamp(0.0, 1.0);
+            e.ui.set_blend(UiBlend::Alpha);
+            e.ui.rect(glam::Vec2::ZERO, glam::Vec2::new(w as f32, h as f32), 0.0, [0.0, 0.0, 0.0, a * a * (3.0 - 2.0 * a)]);
+            self.game_fade -= raw_dt.min(1.0 / 30.0);
         }
 
         // Scene render system.
@@ -310,11 +401,17 @@ fn debug_overlay(e: &mut Engine, fps: f32, worst_ms: f32, status: &str) {
     lines.extend(status.split(['\n', '|']).map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned));
     let k = (h as f32 / 1080.0).max(0.75);
     let (size, step) = (17.0 * k, 22.0 * k);
+    e.ui.set_blend(UiBlend::Alpha);
     e.ui.rect(glam::Vec2::splat(8.0 * k), glam::Vec2::new(720.0 * k, step * lines.len() as f32 + 14.0 * k), 6.0 * k, [0.0, 0.0, 0.0, 0.62]);
     for (i, l) in lines.iter().enumerate() {
         let color = if i == 0 { [0.55, 1.0, 0.55, 1.0] } else { [1.0; 4] };
         e.ui.text(glam::Vec2::new(18.0 * k, 15.0 * k + step * i as f32), size, 0, l.as_str(), color, dirgon_render::Align::Left);
     }
+}
+
+fn screenshot_name() -> String {
+    let _ = std::fs::create_dir_all("screenshots");
+    format!("screenshots/dirgon_{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs())
 }
 
 /// A monospace system font for the overlay when the game loaded none.
@@ -350,7 +447,7 @@ impl<G: Game> ApplicationHandler for Runner<G> {
                 return;
             }
         };
-        let mut engine = Engine {
+        let engine = Engine {
             window,
             renderer,
             input: Input::default(),
@@ -375,18 +472,14 @@ impl<G: Game> ApplicationHandler for Runner<G> {
             quit: false,
             cursor_captured: false,
         };
-        let t = Instant::now();
-        if let Err(err) = self.game.init(&mut engine) {
-            self.failed = Some(err.context("game init"));
-            event_loop.exit();
-            return;
-        }
-        log::info!("game initialised in {:.2} s", t.elapsed().as_secs_f32());
-        if engine.auto_cursor {
-            engine.set_cursor_captured(true);
-        }
         self.engine = Some(engine);
-        self.last_frame = Instant::now();
+        let intro = self.config.intro && self.config.exit_after_frames.is_none() && std::env::var_os("DIRGON_NO_INTRO").is_none_or(|v| v == "0");
+        if intro {
+            self.intro = Some(Intro::new());
+            self.last_frame = Instant::now();
+        } else if self.init_game(event_loop) {
+            self.start_game();
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -425,7 +518,7 @@ impl<G: Game> ApplicationHandler for Runner<G> {
                 e.input.on_cursor_moved(position.x as f32, position.y as f32);
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if e.auto_cursor && state == ElementState::Pressed && !e.cursor_captured {
+                if e.auto_cursor && state == ElementState::Pressed && !e.cursor_captured && self.intro.is_none() {
                     e.set_cursor_captured(true);
                 }
                 e.input.on_mouse_button(button, state == ElementState::Pressed);
@@ -458,8 +551,21 @@ impl<G: Game> ApplicationHandler for Runner<G> {
 pub fn run<G: Game>(config: AppConfig, game: G) -> Result<()> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut runner =
-        Runner { game, config, engine: None, last_frame: Instant::now(), title_timer: 0.0, fps_frames: 0, failed: None, shown_fps: 0.0, shown_worst_ms: 0.0, worst_ms: 0.0, overlay_font_tried: false };
+    let mut runner = Runner {
+        game,
+        config,
+        engine: None,
+        last_frame: Instant::now(),
+        title_timer: 0.0,
+        fps_frames: 0,
+        failed: None,
+        shown_fps: 0.0,
+        shown_worst_ms: 0.0,
+        worst_ms: 0.0,
+        overlay_font_tried: false,
+        intro: None,
+        game_fade: 0.0,
+    };
     event_loop.run_app(&mut runner)?;
     match runner.failed {
         Some(e) => Err(e),

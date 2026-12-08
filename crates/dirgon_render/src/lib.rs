@@ -17,7 +17,7 @@ pub use culling::Frustum;
 pub use resources::{GpuModel, KitPiece, MaterialDesc, MaterialId, MeshId, ModelId, ModelPart, TextureId};
 // (TrackedResources is defined in this file.)
 pub use types::{LineVertex, MAX_POINT_LIGHTS, Particle};
-pub use ui::{Align, UiFrame};
+pub use ui::{Align, UiBlend, UiFrame};
 
 use resources::Resources;
 use types::*;

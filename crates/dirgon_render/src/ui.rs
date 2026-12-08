@@ -16,6 +16,19 @@ pub enum Align {
     Right,
 }
 
+/// How UI draws combine with what is already on screen. Set with [`UiFrame::set_blend`]; every
+/// frame starts in [`UiBlend::Alpha`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UiBlend {
+    /// Normal "over" compositing.
+    #[default]
+    Alpha = 0,
+    /// Light adds up: sparks, flares, energy effects.
+    Additive = 1,
+    /// Per-channel maximum: overlapping glows merge without hot spots (neon, halos).
+    Lighten = 2,
+}
+
 #[derive(Clone, Debug)]
 pub enum UiCmd {
     Rect { min: Vec2, size: Vec2, radius: f32, color: [f32; 4], border: f32 },
@@ -31,6 +44,8 @@ pub enum UiCmd {
     Tri { pts: [Vec2; 3], color: [f32; 4] },
     /// Anti-aliased segment with round caps.
     Line { a: Vec2, b: Vec2, thickness: f32, color: [f32; 4] },
+    /// Blend mode for the commands that follow.
+    Blend(UiBlend),
 }
 
 /// Commands recorded by the game for one frame (colours are sRGB, 0..1).
@@ -93,6 +108,10 @@ impl UiFrame {
     pub fn line(&mut self, a: Vec2, b: Vec2, thickness: f32, color: [f32; 4]) {
         self.cmds.push(UiCmd::Line { a, b, thickness, color });
     }
+    /// Blend mode for everything recorded after this call (until the next `set_blend`).
+    pub fn set_blend(&mut self, blend: UiBlend) {
+        self.cmds.push(UiCmd::Blend(blend));
+    }
     /// Closed or open polyline.
     pub fn polyline(&mut self, pts: &[Vec2], thickness: f32, color: [f32; 4], closed: bool) {
         for w in pts.windows(2) {
@@ -118,6 +137,25 @@ struct UiVertex {
 
 const UI_ATTRS: [wgpu::VertexAttribute; 6] =
     wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x4, 4 => Float32x4, 5 => Float32];
+
+const BLENDS: [UiBlend; 3] = [UiBlend::Alpha, UiBlend::Additive, UiBlend::Lighten];
+
+/// The shader outputs premultiplied colour, so every mode is a plain fixed-function blend.
+fn blend_state(blend: UiBlend) -> wgpu::BlendState {
+    use wgpu::{BlendComponent, BlendFactor, BlendOperation};
+    let comp = |src_factor, dst_factor, operation| BlendComponent { src_factor, dst_factor, operation };
+    match blend {
+        UiBlend::Alpha => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        UiBlend::Additive => wgpu::BlendState {
+            color: comp(BlendFactor::One, BlendFactor::One, BlendOperation::Add),
+            alpha: comp(BlendFactor::Zero, BlendFactor::One, BlendOperation::Add),
+        },
+        UiBlend::Lighten => wgpu::BlendState {
+            color: comp(BlendFactor::One, BlendFactor::One, BlendOperation::Max),
+            alpha: comp(BlendFactor::One, BlendFactor::One, BlendOperation::Max),
+        },
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Glyph {
@@ -214,12 +252,14 @@ pub struct UiRenderer {
     image_groups: HashMap<u32, wgpu::BindGroup>,
     white_group: wgpu::BindGroup,
     sampler: wgpu::Sampler,
-    pipeline_surface: wgpu::RenderPipeline,
-    pipeline_capture: wgpu::RenderPipeline,
+    /// Indexed by `UiBlend`.
+    pipelines_surface: [wgpu::RenderPipeline; 3],
+    pipelines_capture: [wgpu::RenderPipeline; 3],
     vbuf: wgpu::Buffer,
     vcap: usize,
     verts: Vec<UiVertex>,
-    draws: Vec<(Option<TextureId>, u32, u32)>,
+    draws: Vec<(Option<TextureId>, UiBlend, u32, u32)>,
+    blend: UiBlend,
 }
 
 impl UiRenderer {
@@ -281,7 +321,7 @@ impl UiRenderer {
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(white) }],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ui"), bind_group_layouts: &[Some(&layout0), Some(&image_layout)], immediate_size: 0 });
-        let pipeline = |format| {
+        let pipeline = |format, blend| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("ui"),
                 layout: Some(&pl),
@@ -298,7 +338,7 @@ impl UiRenderer {
                     module: &module,
                     entry_point: Some("fs_ui"),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend_state(blend)), write_mask: wgpu::ColorWrites::ALL })],
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -320,12 +360,13 @@ impl UiRenderer {
             image_groups: HashMap::new(),
             white_group,
             sampler,
-            pipeline_surface: pipeline(surface_format),
-            pipeline_capture: pipeline(capture_format),
+            pipelines_surface: BLENDS.map(|b| pipeline(surface_format, b)),
+            pipelines_capture: BLENDS.map(|b| pipeline(capture_format, b)),
             vbuf,
             vcap,
             verts: Vec::new(),
             draws: Vec::new(),
+            blend: UiBlend::Alpha,
         }
     }
 
@@ -364,17 +405,20 @@ impl UiRenderer {
         for i in [0, 1, 2, 0, 2, 3] {
             self.verts.push(v(i));
         }
+        let blend = self.blend;
         match self.draws.last_mut() {
-            Some((img, _, count)) if *img == image => *count += 6,
-            _ => self.draws.push((image, start, 6)),
+            Some((img, b, _, count)) if *img == image && *b == blend => *count += 6,
+            _ => self.draws.push((image, blend, start, 6)),
         }
     }
 
     fn tessellate(&mut self, frame: &UiFrame) {
         self.verts.clear();
         self.draws.clear();
+        self.blend = UiBlend::Alpha;
         for cmd in &frame.cmds {
             match cmd {
+                UiCmd::Blend(b) => self.blend = *b,
                 UiCmd::Rect { min, size, radius, color, border } => {
                     let pad = 1.0;
                     let a = *min - Vec2::splat(pad);
@@ -521,18 +565,16 @@ impl UiRenderer {
         }
         let g = [size.0 as f32, size.1 as f32, 1.0 / size.0 as f32, 1.0 / size.1 as f32];
         queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&g));
-        for (_, tex, _) in self.draws.iter().map(|d| ((), d.0, ())) {
-            if let Some(t) = tex {
-                if !self.image_groups.contains_key(&t.0) {
-                    if let Some(view) = textures(t) {
-                        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("ui image"),
-                            layout: &self.image_layout,
-                            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
-                        });
-                        self.image_groups.insert(t.0, bg);
-                    }
-                }
+        for t in self.draws.iter().filter_map(|d| d.0) {
+            if !self.image_groups.contains_key(&t.0)
+                && let Some(view) = textures(t)
+            {
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ui image"),
+                    layout: &self.image_layout,
+                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
+                });
+                self.image_groups.insert(t.0, bg);
             }
         }
         let _ = &self.sampler;
@@ -550,10 +592,15 @@ impl UiRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(if *capture { &self.pipeline_capture } else { &self.pipeline_surface });
+            let pipelines = if *capture { &self.pipelines_capture } else { &self.pipelines_surface };
             pass.set_bind_group(0, &self.group0, &[]);
             pass.set_vertex_buffer(0, self.vbuf.slice(..));
-            for (img, start, count) in &self.draws {
+            let mut bound = None;
+            for (img, blend, start, count) in &self.draws {
+                if bound != Some(*blend) {
+                    pass.set_pipeline(&pipelines[*blend as usize]);
+                    bound = Some(*blend);
+                }
                 let group = img.and_then(|t| self.image_groups.get(&t.0)).unwrap_or(&self.white_group);
                 pass.set_bind_group(1, group, &[]);
                 pass.draw(*start..start + count, 0..1);

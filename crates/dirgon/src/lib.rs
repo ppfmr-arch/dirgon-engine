@@ -4,10 +4,13 @@
 //! * [`scene`] — entities with typed components (mini ECS).
 //! * [`anim`] — animation playback and blending on top of `dirgon_assets::animation`.
 //! * [`debug`] — debug line drawing and a frame profiler.
+//!
+//! [`run`] opens with the engine intro (the "DIRGON ENGINE" logo); see [`AppConfig::intro`].
 
 pub mod anim;
 pub mod app;
 pub mod debug;
+mod intro;
 pub mod ragdoll;
 pub mod scene;
 

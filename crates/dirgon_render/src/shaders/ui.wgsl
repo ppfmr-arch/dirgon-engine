@@ -113,5 +113,6 @@ fn fs_ui(in: UiOut) -> @location(0) vec4<f32> {
         c.a *= coverage(sd_arc(r, vec2<f32>(sin(h), cos(h)), in.params.x, in.params.y), 0.0);
     }
     if (c.a <= 0.002) { discard; }
-    return c;
+    // Premultiplied: the pipeline's blend state picks over / additive / lighten.
+    return vec4<f32>(c.rgb * c.a, c.a);
 }
