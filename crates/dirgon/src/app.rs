@@ -101,6 +101,12 @@ impl Engine {
         self.draws.push(DrawInstance { model, transform, joint_offset: offset });
     }
 
+    /// Replace the first-person layer, for example to preview loadout settings.
+    pub fn clear_overlay(&mut self){
+        self.overlay.clear();
+        self.overlay_particles.clear();
+    }
+
     /// Draw into the first-person overlay layer (depth cleared, `overlay_fov` projection).
     pub fn draw_overlay(&mut self, model: ModelId, transform: Mat4) {
         self.overlay.push(DrawInstance::new(model, transform));
@@ -428,6 +434,7 @@ impl<G: Game> ApplicationHandler for Runner<G> {
             return;
         }
         let attrs = Window::default_attributes()
+            .with_visible(self.config.exit_after_frames.is_none())
             .with_title(&self.config.title)
             .with_inner_size(LogicalSize::new(self.config.width, self.config.height))
             .with_fullscreen(self.config.fullscreen.then_some(Fullscreen::Borderless(None)));
@@ -485,7 +492,7 @@ impl<G: Game> ApplicationHandler for Runner<G> {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::RedrawRequested => self.frame(event_loop),
+            WindowEvent::RedrawRequested if self.config.exit_after_frames.is_none() => self.frame(event_loop),
             _ => {}
         }
         let Some(e) = self.engine.as_mut() else { return };
@@ -540,7 +547,12 @@ impl<G: Game> ApplicationHandler for Runner<G> {
         }
     }
 
-    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        // Off-screen QA captures receive no redraw events on some window managers.
+        if self.config.exit_after_frames.is_some() && self.engine.is_some() && !el.exiting() {
+            self.frame(el);
+            return;
+        }
         if let Some(e) = &self.engine {
             e.window.request_redraw();
         }

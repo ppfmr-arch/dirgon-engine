@@ -97,6 +97,39 @@ impl Animator {
         self.skeleton.joint_matrices(&self.pose, &mut self.globals, &mut self.joints);
     }
 
+    /// Two-bone IK in model space. 'pole' points into the desired bend plane.
+    /// Reach is clamped inside the triangle limits to keep a stable elbow/knee.
+    pub fn solve_limb(&mut self, chain: [usize; 3], target: glam::Vec3, pole: glam::Vec3) {
+        use glam::Quat;
+        let [a,b,c]=chain;
+        let [root,mid,end]=chain.map(|id|self.node_global(id).w_axis.truncate());
+        let upper=root.distance(mid);
+        let lower=mid.distance(end);
+        if upper.min(lower)<0.0005 {return;}
+        let axis=(target-root).normalize_or((end-root).normalize_or(glam::Vec3::Y));
+        let bend=(pole-axis*pole.dot(axis)).normalize_or(axis.any_orthonormal_vector());
+        let length=target.distance(root).clamp((upper-lower).abs()+0.0001,upper+lower-0.0001);
+        let along=(upper*upper+length*length-lower*lower)/(2.*length);
+        let radius=(upper*upper-along*along).max(0.).sqrt();
+        let elbow=axis*along+bend*radius;
+        self.rotate_bone(a,Quat::from_rotation_arc((mid-root).normalize(),elbow.normalize()));
+        let curr=(self.node_global(c).w_axis-self.node_global(b).w_axis).truncate();
+        self.rotate_bone(b,Quat::from_rotation_arc(curr.normalize(),(axis*length-elbow).normalize()));
+    }
+
+    pub fn orient_bone(&mut self, bone:usize, model_rotation:glam::Quat) {
+        let current=self.node_global(bone).to_scale_rotation_translation().1;
+        self.rotate_bone(bone,(model_rotation*current.inverse()).normalize());
+    }
+
+    /// Blend a set of small local rotations relative to the bind pose in one hierarchy pass.
+    pub fn rest_offsets(&mut self, changes:&[(usize,glam::Quat)]) {
+        for &(id,q) in changes {
+            self.pose.rotation[id]=(self.skeleton.rest.rotation[id]*q).normalize();
+        }
+        self.skeleton.joint_matrices(&self.pose, &mut self.globals, &mut self.joints);
+    }
+
     /// Recompute globals from the current pose, replacing some nodes' model-space transforms
     /// (children of an overridden node follow it). Used by the ragdoll.
     pub fn pose_with_overrides(&mut self, overrides: &[(usize, Mat4)]) {

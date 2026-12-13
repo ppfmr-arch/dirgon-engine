@@ -162,6 +162,9 @@ pub struct PrimitiveData {
     pub uvs: Vec<[f32; 2]>,
     /// Second UV set (baked light maps); empty reads as zeros.
     pub uvs1: Vec<[f32; 2]>,
+    /// Optional vertex paint in sRGB. Alpha stores ambient visibility. Missing
+    /// entries default to white with full ambient light, preserving legacy meshes.
+    pub tint_ao: Vec<[u8; 4]>,
     /// Empty when the primitive is not skinned.
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,

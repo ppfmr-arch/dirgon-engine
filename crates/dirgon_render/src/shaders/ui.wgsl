@@ -87,13 +87,13 @@ fn sd_arc(p_in: vec2<f32>, sc: vec2<f32>, ra: f32, rb: f32) -> f32 {
 @fragment
 fn fs_ui(in: UiOut) -> @location(0) vec4<f32> {
     let m = u32(in.mode + 0.5);
-    let img = textureSampleLevel(image, ui_sampler, in.uv, 0.0);
+    let img = textureSampleBias(image, ui_sampler, in.uv, -0.18);
     let glyph = textureSampleLevel(atlas, ui_sampler, in.uv, 0.0).r;
     var c = in.color;
     if (m == 0u) {
         c.a *= coverage(sd_round_rect(in.local, in.params.xy, in.params.z), in.params.w);
     } else if (m == 1u) {
-        c.a *= glyph;
+        c.a *= smoothstep(0.035, 0.985, glyph);
     } else if (m == 2u) {
         c = vec4<f32>(img.rgb * c.rgb, img.a * c.a);
         if (in.params.x > 0.0) {

@@ -85,6 +85,18 @@ pub struct MaterialDesc {
     /// See `MaterialData::bake_mul_tex`.
     pub bake_mul_tex: Option<TextureId>,
     pub bake_add_tex: Option<TextureId>,
+    /// Positive values enable parallax interiors on vertical pane geometry.
+    /// UV1 provides aspect and a style seed.
+    pub interior_depth: f32,
+    /// Optional scrolling wave slopes, in UV cycles per second. A zero
+    /// value leaves the regular static metallic/roughness model in use.
+    pub wave_speed: f32,
+    /// Optional terrain snow line in world units. The layer accumulates
+    /// on shallow slopes with a noisy transition to clear rock.
+    pub snow_line: Option<f32>,
+    /// Radius-dependent slope for a curved reflective plate. UV1 spans
+    /// [-1,1] across the face. Zero leaves standard PBR shading untouched.
+    pub lens_curvature:f32,
 }
 
 impl Default for MaterialDesc {
@@ -111,6 +123,10 @@ impl Default for MaterialDesc {
             outline_tex: None,
             bake_mul_tex: None,
             bake_add_tex: None,
+            interior_depth: 0.0,
+            wave_speed: 0.0,
+            snow_line: None,
+        lens_curvature:0.,
         }
     }
 }
@@ -279,6 +295,7 @@ impl Resources {
                 normal: prim.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
                 uv: prim.uvs.get(i).copied().unwrap_or([0.0; 2]),
                 uv1: prim.uvs1.get(i).copied().unwrap_or([0.0; 2]),
+                tint_ao: prim.tint_ao.get(i).copied().unwrap_or([255; 4]),
             })
             .collect();
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -424,6 +441,11 @@ impl Resources {
                 self.create_material(device, &desc)
             })
             .collect();
+        self.upload_with_materials(device, data, &mat_ids)
+    }
+
+    pub fn upload_with_materials(&mut self, device: &wgpu::Device, data: &ModelData, mat_ids: &[MaterialId]) -> ModelId {
+        assert_eq!(mat_ids.len(),data.materials.len());
         let mesh_ids: Vec<Vec<(MeshId, Option<usize>, bool)>> = data
             .meshes
             .iter()
@@ -498,6 +520,10 @@ pub fn material_desc_from_data(m: &MaterialData, tex_ids: &[TextureId]) -> Mater
     let t = |r: &Option<dirgon_assets::TexRef>| r.as_ref().map(|r| tex_ids[r.texture]);
     let (uv_scale, uv_offset) = m.base_color_tex.as_ref().map(|r| (r.uv_scale, r.uv_offset)).unwrap_or(([1.0; 2], [0.0; 2]));
     MaterialDesc {
+        interior_depth: 0.0,
+        wave_speed: 0.0,
+        snow_line: None,
+        lens_curvature:0.,
         base_color: m.base_color,
         base_color_tex: t(&m.base_color_tex),
         metallic: m.metallic,
@@ -541,7 +567,8 @@ fn material_uniform(d: &MaterialDesc) -> MaterialUniform {
         // z: baked light on UV1, w: the bake has an add layer.
         flags: [mode, d.double_sided as u32, d.bake_mul_tex.is_some() as u32, d.bake_add_tex.is_some() as u32],
         toon: [toon.shade[0], toon.shade[1], toon.shade[2], toon.threshold],
-        toon_params: [toon.softness, toon.rim, d.toon.is_some() as u32 as f32, 0.0],
+        toon_params: [toon.softness, toon.rim, d.toon.is_some() as u32 as f32, d.interior_depth],
+        motion: [d.wave_speed, d.snow_line.unwrap_or_default(), d.snow_line.is_some() as u32 as f32, d.lens_curvature],
         outline: [d.outline_color[0], d.outline_color[1], d.outline_color[2], d.outline_width],
     }
 }

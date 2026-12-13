@@ -41,10 +41,11 @@ pub struct MaterialUniform {
     pub flags: [u32; 4],
     /// Toon shade rgb, band threshold.
     pub toon: [f32; 4],
-    /// Band softness, rim strength, toon enabled (1/0), unused.
+    /// Band softness, rim strength, toon enabled (1/0), room depth.
     pub toon_params: [f32; 4],
     /// Outline colour rgb, width in pixels at 1080p.
     pub outline: [f32; 4],
+    pub motion: [f32; 4],
 }
 
 #[repr(C)]
@@ -61,6 +62,7 @@ pub struct Vertex {
     pub normal: [f32; 3],
     pub uv: [f32; 2],
     pub uv1: [f32; 2],
+    pub tint_ao: [u8; 4],
 }
 
 #[repr(C)]
@@ -121,8 +123,8 @@ pub fn particle_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
-pub const VERTEX_ATTRS: [wgpu::VertexAttribute; 4] =
-    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 10 => Float32x2];
+pub const VERTEX_ATTRS: [wgpu::VertexAttribute; 5] =
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 10 => Float32x2, 11 => Unorm8x4];
 pub const INSTANCE_ATTRS: [wgpu::VertexAttribute; 5] =
     wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Uint32x4];
 pub const SKIN_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![8 => Uint16x4, 9 => Float32x4];

@@ -114,6 +114,11 @@ impl MeshBuilder {
         let base = self.prim.positions.len() as u32;
         let nm = Mat3::from_mat4(m).inverse().transpose();
         let flip = Mat3::from_mat4(m).determinant() < 0.0;
+        if !other.tint_ao.is_empty() || !self.prim.tint_ao.is_empty(){
+            self.prim.tint_ao.resize(base as usize,[255;4]);
+            self.prim.tint_ao.extend_from_slice(&other.tint_ao);
+            self.prim.tint_ao.resize(base as usize+other.positions.len(),[255;4]);
+        }
         for (i, p) in other.positions.iter().enumerate() {
             self.prim.positions.push(m.transform_point3(Vec3::from(*p)).to_array());
             let n = other.normals.get(i).map(|n| (nm * Vec3::from(*n)).normalize_or(Vec3::Y)).unwrap_or(Vec3::Y);

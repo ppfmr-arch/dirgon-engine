@@ -1,6 +1,7 @@
 //! Dirgon renderer: wgpu forward+ style PBR with reverse-Z, 4x MSAA HDR, cascaded shadow maps,
 //! image-based lighting from an HDR environment, height fog, bloom and ACES tonemapping.
 
+mod obscurance;
 pub mod culling;
 pub mod resources;
 pub mod types;
@@ -31,6 +32,10 @@ const BLOOM_LEVELS: usize = 6;
 
 #[derive(Clone, Debug)]
 pub struct RendererSettings {
+    /// Studio fill light in camera space for the first-person layer only.
+    pub overlay_fill: Vec3,
+    /// Zero disables both extra screen-space contact shading passes.
+    pub contact_shading: f32,
     pub msaa: u32,
     pub shadow_resolution: u32,
     pub vsync: bool,
@@ -49,6 +54,8 @@ pub struct RendererSettings {
 impl Default for RendererSettings {
     fn default() -> Self {
         Self {
+            overlay_fill: Vec3::ZERO,
+            contact_shading: 0.0,
             msaa: 4,
             shadow_resolution: 2048,
             vsync: true,
@@ -304,6 +311,8 @@ pub struct Renderer {
     res: Resources,
     tracking: Option<TrackedResources>,
 
+    contacts: obscurance::Obscurance,
+    contact_maps: obscurance::Surfaces,
     frame_layout: wgpu::BindGroupLayout,
     shadow_layout: wgpu::BindGroupLayout,
     post_layout: wgpu::BindGroupLayout,
@@ -893,6 +902,8 @@ impl Renderer {
         let tonemap_capture_pipeline = post_pipeline("tonemap capture", "fs_tonemap", CAPTURE_FORMAT, None);
 
         let targets = Self::make_targets(&device, &post_layout, &post_sampler, config.width, config.height, msaa);
+        let contacts = obscurance::Obscurance::new(&device, msaa);
+        let contact_maps = contacts.surfaces(&device,&targets.depth,config.width,config.height);
         let ui = ui::UiRenderer::new(&device, config.format, CAPTURE_FORMAT, &res.textures[res.white_srgb.0 as usize].view);
 
         Ok(Self {
@@ -904,6 +915,7 @@ impl Renderer {
             adapter_info,
             res,
             tracking: None,
+            contacts,contact_maps,
             frame_layout,
             shadow_layout,
             post_layout,
@@ -1029,7 +1041,7 @@ impl Renderer {
         let rt_tex = rt | wgpu::TextureUsages::TEXTURE_BINDING;
         let msaa_color = (msaa > 1).then(|| tex("msaa hdr", width, height, HDR_FORMAT, msaa, rt));
         let hdr = tex("hdr", width, height, HDR_FORMAT, 1, rt_tex);
-        let depth = tex("depth", width, height, DEPTH_FORMAT, msaa, rt);
+        let depth = tex("depth", width, height, DEPTH_FORMAT, msaa, rt_tex);
         let mut bloom = Vec::new();
         let (mut w, mut h) = (width / 2, height / 2);
         for _ in 0..BLOOM_LEVELS {
@@ -1112,6 +1124,11 @@ impl Renderer {
     }
     pub fn upload_model(&mut self, data: &ModelData) -> ModelId {
         self.res.upload_model(&self.device, &self.queue, data)
+    }
+    /// Import a model (including skins) with an existing shared material set.
+    /// Slots correspond to the source glTF material order.
+    pub fn upload_with_materials(&mut self, data: &ModelData, materials: &[MaterialId]) -> ModelId {
+        self.res.upload_with_materials(&self.device, data, materials)
     }
     /// Build a model from already uploaded meshes/materials.
     pub fn create_model(&mut self, name: &str, parts: Vec<(MeshId, MaterialId, Mat4)>) -> ModelId {
@@ -1218,6 +1235,14 @@ impl Renderer {
         r.max(Vec3::ZERO)
     }
 
+    /// Swap present mode without rebuilding the render targets.
+    pub fn set_vsync(&mut self, enabled:bool) {
+        if self.settings.vsync==enabled {return;}
+        self.settings.vsync=enabled;
+        self.config.present_mode=if enabled {wgpu::PresentMode::AutoVsync}else{wgpu::PresentMode::AutoNoVsync};
+        self.surface.configure(&self.device,&self.config);
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -1226,6 +1251,7 @@ impl Renderer {
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
         self.targets = Self::make_targets(&self.device, &self.post_layout, &self.post_sampler, width, height, self.settings.msaa);
+        self.contact_maps=self.contacts.surfaces(&self.device,&self.targets.depth,width,height);
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -1567,6 +1593,14 @@ impl Renderer {
             let ov_proj = ov_cam.projection(aspect);
             let ov_vp = ov_proj * cam.view;
             let mut ofu = fu;
+            let fill = self.settings.overlay_fill;
+            if fill.max_element() > 0.0 {
+                let i = (ofu.light_info[0] as usize).min(MAX_POINT_LIGHTS-1);
+                let pos = inv_view.transform_point3(Vec3::new(-0.49, 0.48, -0.46));
+                ofu.lights[i * 2] = [pos.x, pos.y, pos.z, 2.8];
+                ofu.lights[i * 2 + 1] = [fill.x, fill.y, fill.z, 0.0];
+                ofu.light_info[0] = (i + 1) as f32;
+            }
             ofu.proj = m4(&ov_proj);
             ofu.view_proj = m4(&ov_vp);
             ofu.inv_view_proj = m4(&ov_vp.inverse());
@@ -1641,15 +1675,16 @@ impl Renderer {
             }
         }
 
+        let contacts=self.settings.contact_shading>0.0;
         // ---- main HDR pass ----
         {
             let t = &self.targets;
             let (view, resolve) = match &t.msaa_color {
-                Some(m) => (m, if has_overlay { None } else { Some(&t.hdr) }),
+                Some(m) => (m, if has_overlay || contacts { None } else { Some(&t.hdr) }),
                 None => (&t.hdr, None),
             };
             // With an overlay the multisampled image is kept and resolved by the overlay pass.
-            let color_store = if has_overlay || t.msaa_color.is_none() { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
+            let color_store = if has_overlay || contacts || t.msaa_color.is_none() { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1660,7 +1695,7 @@ impl Renderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &t.depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: if contacts {wgpu::StoreOp::Store} else {wgpu::StoreOp::Discard} }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
@@ -1735,6 +1770,14 @@ impl Renderer {
             }
         }
 
+        if contacts {
+            let t=&self.targets;
+            let target=t.msaa_color.as_ref().unwrap_or(&t.hdr);
+            let resolve=(t.msaa_color.is_some() && !has_overlay).then_some(&t.hdr);
+            self.contacts.render(&mut encoder,&self.queue,&self.contact_maps,&cam,aspect,
+                self.settings.contact_shading,target,resolve);
+            stats.draw_calls+=2;
+        }
         // ---- first-person overlay: cleared depth, own projection ----
         if has_overlay {
             let t = &self.targets;
@@ -1927,7 +1970,13 @@ impl Renderer {
             }
             drop(data);
             buf.unmap();
-            match image::RgbaImage::from_raw(w, h, rgba).map(|img| img.save(&path)) {
+            match image::RgbaImage::from_raw(w, h, rgba).map(|img| {
+                if matches!(path.extension().and_then(|e|e.to_str()),Some("jpg"|"jpeg")){
+                    let mut out=std::io::BufWriter::new(std::fs::File::create(&path)?);
+                    let image=image::DynamicImage::ImageRgba8(img).into_rgb8();
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out,93).encode_image(&image)
+                }else{img.save(&path)}
+            }) {
                 Some(Ok(())) => log::info!("screenshot saved to {}", path.display()),
                 Some(Err(e)) => log::error!("screenshot failed: {e}"),
                 None => log::error!("screenshot buffer size mismatch"),

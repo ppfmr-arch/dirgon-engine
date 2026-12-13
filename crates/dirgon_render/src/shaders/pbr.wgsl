@@ -8,8 +8,9 @@ struct Material {
     uv_transform: vec4<f32>,  // scale.xy, offset.zw
     flags: vec4<u32>,         // x: alpha mode (0 opaque, 1 mask, 2 blend), y: double sided
     toon: vec4<f32>,          // shade rgb, band threshold
-    toon_params: vec4<f32>,   // band softness, rim, enabled
+    toon_params: vec4<f32>,   // band softness, rim, enabled, window depth
     outline: vec4<f32>,       // colour rgb, width in pixels at 1080p
+    motion: vec4<f32>,        // x: wave speed, yz: snow line and enable flag, w: lens curvature
 };
 
 @group(1) @binding(0) var<uniform> material: Material;
@@ -28,6 +29,7 @@ struct VertexIn {
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(10) uv1: vec2<f32>,
+    @location(11) tint_ao: vec4<f32>,
 };
 
 struct InstanceIn {
@@ -50,6 +52,7 @@ struct VsOut {
     @location(2) uv: vec2<f32>,
     @location(3) view_depth: f32,
     @location(4) uv1: vec2<f32>,
+    @location(5) tint_ao: vec4<f32>,
 };
 
 fn normal_matrix(m: mat4x4<f32>) -> mat3x3<f32> {
@@ -60,7 +63,7 @@ fn normal_matrix(m: mat4x4<f32>) -> mat3x3<f32> {
     return mat3x3<f32>(cross(b, c) * s, cross(c, a) * s, cross(a, b) * s);
 }
 
-fn finish_vertex(model: mat4x4<f32>, pos: vec3<f32>, nrm: vec3<f32>, uv: vec2<f32>, uv1: vec2<f32>) -> VsOut {
+fn finish_vertex(model: mat4x4<f32>, pos: vec3<f32>, nrm: vec3<f32>, uv: vec2<f32>, uv1: vec2<f32>, paint: vec4<f32>) -> VsOut {
     let world = model * vec4<f32>(pos, 1.0);
     var out: VsOut;
     out.clip = frame.view_proj * world;
@@ -68,6 +71,7 @@ fn finish_vertex(model: mat4x4<f32>, pos: vec3<f32>, nrm: vec3<f32>, uv: vec2<f3
     out.normal = normal_matrix(model) * nrm;
     out.uv = uv;
     out.uv1 = uv1;
+    out.tint_ao = vec4<f32>(pow(paint.rgb, vec3<f32>(2.2)), paint.a);
     out.view_depth = -(frame.view * world).z;
     return out;
 }
@@ -75,7 +79,7 @@ fn finish_vertex(model: mat4x4<f32>, pos: vec3<f32>, nrm: vec3<f32>, uv: vec2<f3
 @vertex
 fn vs_static(v: VertexIn, inst: InstanceIn) -> VsOut {
     let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
-    return finish_vertex(model, v.position, v.normal, v.uv, v.uv1);
+    return finish_vertex(model, v.position, v.normal, v.uv, v.uv1, v.tint_ao);
 }
 
 fn skin_matrix(base: u32, s: SkinIn) -> mat4x4<f32> {
@@ -91,7 +95,7 @@ fn vs_skinned(v: VertexIn, inst: InstanceIn, s: SkinIn) -> VsOut {
     let skin = skin_matrix(inst.extra.x, s);
     let p = (skin * vec4<f32>(v.position, 1.0)).xyz;
     let n = (skin * vec4<f32>(v.normal, 0.0)).xyz;
-    return finish_vertex(model, p, n, v.uv, v.uv1);
+    return finish_vertex(model, p, n, v.uv, v.uv1, v.tint_ao);
 }
 
 // ---- inverted-hull outline ----------------------------------------------------------------
@@ -231,9 +235,122 @@ fn shadow_factor(world_pos: vec3<f32>, n: vec3<f32>, view_depth: f32, frag: vec2
     return mix(1.0, s, frame.sun_dir.w);
 }
 
+// Interior mapping for vertical window quads. UV0 spans the opening and
+// UV1 packs width/height and a stable room variant. Only the glass receives
+// reflections. Every wall in the virtual room is a ray/box intersection.
+fn window_light(uv:vec2<f32>, props:vec2<f32>, n:vec3<f32>, view:vec3<f32>, tint:vec3<f32>,
+                depth:f32, dist:f32, grain:f32) -> vec3<f32> {
+    let up=vec3<f32>(0.,1.,0.);
+    let side=normalize(cross(up,n));
+    let face=max(0.03,dot(view,n));
+    let aspect=max(props.x,0.28);
+    let seed=fract(props.y);
+    let hall=props.y>0.999;
+    let opening=clamp(uv,vec2<f32>(0.0001),vec2<f32>(0.9999));
+    let ofs=select(0.435,0.64,hall);
+    let ray=vec2<f32>(-dot(view,side)/aspect,dot(view,up))/face;
+    let origin=(opening-0.5)*ofs+0.5;
+    let d=ray*ofs;
+    let wall=select(origin,1.-origin,d>vec2<f32>(0.))/max(vec2<f32>(0.0001),abs(d));
+    let back=depth*(0.66+seed*0.68);
+    let t=min(back,min(wall.x,wall.y));
+    let q=origin+t*d;
+    let ceiling=q.y<0.0001;
+    let floor=q.y>0.9999;
+    let across=select(t/back,q.x,t>=back);
+    let wash=mix(vec3<f32>(0.47,0.57,0.66),vec3<f32>(1.,0.746,0.45),smoothstep(0.33,0.82,seed));
+    var room=wash * (0.012+0.062*seed);
+    let daylight=0.36+0.64*max(0.,1.-t/back);
+    if ceiling {
+        let c=q.x-0.5;
+        let z=t/back-0.42;
+        let light=1.-smoothstep(0.042,0.072,abs(z)+abs(c)*0.08);
+        let width=select(0.125,0.31,hall);
+        let bar=light*(1.-smoothstep(width,width+0.04,abs(c)));
+        let fall=exp(-19.*(c*c+z*z));
+        room=room*1.26+wash*(bar+fall*0.12)*select(0.06,0.42,hall||seed>0.77);
+        let seam=min(abs(fract(q.x*4.)-0.5),abs(fract(t*5.)-0.5));
+        if hall{room*=0.60+smoothstep(0.023,0.052,seam)*0.4;}
+    } else if floor {
+        room*=0.48;
+    } else {
+        let doors=abs(fract(across*2.+seed*4.)-0.5);
+        let doorway=step(doors,0.227)*step(0.359,q.y);
+        let skirting=step(0.921,q.y);
+        room*=1.-doorway*0.593-skirting*0.21;
+        if hall {
+            room+=vec3<f32>(0.129,0.141,0.128)*step(0.05,doors)*step(0.29,q.y)*step(q.y,0.72);
+        }
+    }
+    room*=daylight;
+    let blind=0.075+0.38*seed;
+    let curtains=opening+ray*0.054;
+    let x=curtains.x+0.029*sin(curtains.y*5.2+seed*7.);
+    let drape=abs(x-0.5)-(0.41-0.246*seed);
+    let folds=0.65+0.18*cos(x*117.)+0.12*sin(x*54.+seed*25.);
+    let lod=1.-smoothstep(16.,40.,dist);
+    if !hall && seed<0.77{
+        let sheet=(1.-smoothstep(blind,blind+0.018,curtains.y));
+        let stripe=0.79+0.17*cos(curtains.y*131.)*lod;
+        let slats=select(0.,sheet,seed<0.29);
+        let shade=mix(vec3<f32>(0.184,0.139,0.102),vec3<f32>(0.117,0.13,0.14),seed*1.28);
+        room=mix(room,shade*mix(0.69,folds,lod),smoothstep(-0.02,0.016,drape)*0.806);
+        room=mix(room,vec3<f32>(0.125,0.127,0.12)*stripe,slats*0.96);
+    }
+    let reflection=reflect(-view,n);
+    let sky=textureSampleLevel(env_tex,env_sampler,equirect_uv(reflection),2.6+1.3*grain).rgb;
+    let fresnel=0.054+0.34*pow(1.-clamp(face,0.,1.),3.);
+    let haze=0.91+0.16*grain;
+    let edge=min(opening,1.-opening);
+    let rim=0.71+0.29*smoothstep(0.,0.05,min(edge.x,edge.y));
+    return ((room*0.87+tint*0.068)*haze+sky*fresnel)*rim;
+}
+
+
+// Two crossed wave fields give non-repeating highlights. Sample the filtered
+// environment at grazing angles and an explicit sun lobe close to reflection.
+fn water_light(uv: vec2<f32>, surface: vec3<f32>, view: vec3<f32>, tint: vec3<f32>, dist: f32) -> vec3<f32> {
+    let time = material.motion.x * frame.camera_pos.w;
+    let u1 = uv + time * vec2<f32>(0.95, 0.28);
+    let u2 = vec2<f32>(0.73 * uv.x + 0.68 * uv.y, 0.73 * uv.y - 0.68 * uv.x) * 2.73
+        - time * vec2<f32>(0.67, -0.49);
+    let s1 = textureSample(normal_tex, mat_sampler, u1).rg - 0.5;
+    let s2 = textureSample(normal_tex, mat_sampler, u2).rg - 0.5;
+    let slope = (s1 + 0.67 * s2) * material.emissive.w;
+    let normal = normalize(surface + vec3<f32>(slope.x, slope.x * 0.22, slope.y));
+    let reflection = reflect(-view, normal);
+    let sky_uv = equirect_uv(normalize(vec3<f32>(reflection.x, abs(reflection.y) + 0.038, reflection.z)));
+    let sky = textureSampleLevel(env_tex, env_sampler, sky_uv, 1.36 + min(2., dist * 0.018)).rgb;
+    let fresnel = 0.035 + 0.72 * pow(1. - clamp(dot(view, normal), 0., 1.), 4.);
+    let glint = pow(max(dot(reflection, frame.sun_dir.xyz), 0.), 275.);
+    let scattering = tint * (0.32 + 0.17 * normal.y + 0.37 * slope.y);
+    return mix(scattering, sky * 0.85, fresnel) + glint * frame.sun_color.rgb * 1.91;
+}
+
 struct FsOut {
     @location(0) color: vec4<f32>,
 };
+
+// Opaque curved glass with a cool coating, a small warm interference
+// reflection and a vignette formed by the dark housing. Image detail comes
+// from the active level panorama, so highlights move with the viewer.
+fn coated_glass(p:vec3<f32>, geo:vec3<f32>, uv:vec2<f32>, v:vec3<f32>, tint:vec3<f32>) -> vec3<f32> {
+    let rr=dot(uv,uv);
+    let tangent_slope=uv*vec2<f32>(1.,-1.)*material.motion.w;
+    let n=perturb_normal(geo,p,uv,normalize(vec3<f32>(tangent_slope,1.)));
+    let r=reflect(-v,n);
+    let facing=clamp(dot(n,v),0.,1.);
+    let sky=textureSampleLevel(env_tex,env_sampler,equirect_uv(r),1.68).rgb;
+    let gloss=0.16+0.41*(1.-facing)*(1.-facing);
+    let rim=smoothstep(0.6,1.,rr);
+    let horizon=smoothstep(-0.15,0.44,r.y);
+    let sky_tint=mix(vec3<f32>(0.6,0.46,0.8),vec3<f32>(0.34,0.81,0.95),horizon);
+    let coating=mix(vec3<f32>(0.009,0.024,0.048),tint*0.52+vec3<f32>(0.012,0.024,0.036),horizon);
+    let glint=pow(clamp(dot(r,frame.sun_dir.xyz),0.,1.),256.);
+    let amber=vec3<f32>(1.,0.59,0.27)*pow(max(0.,r.y),8.)*0.15;
+    let halo=pow(max(1.-abs(rr-0.864)*8.,0.),2.)*vec3<f32>(0.021,0.06,0.074);
+    return (coating+sky*sky_tint*gloss+amber+glint*frame.sun_color.rgb)*(1.-0.87*rim)+halo;
+}
 
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
@@ -277,11 +394,42 @@ fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
 
     let metallic = clamp(material.params.x * mr_s.b, 0.0, 1.0);
     let roughness = clamp(material.params.y * mr_s.g, 0.045, 1.0);
-    let ao = mix(1.0, occ_s, material.params.z);
-    let albedo = base.rgb;
+    let ao = mix(1.0, occ_s, material.params.z) * in.tint_ao.a;
+    var albedo = base.rgb * in.tint_ao.rgb;
+    if material.motion.z > 0.5 {
+        let surface = normalize(in.normal);
+        let rise = in.world_pos.y - material.motion.y;
+        let drift = textureSample(base_tex, mat_sampler, in.uv * 0.373 + vec2<f32>(0.018, 0.29)).r;
+        let broken = (base_s.r * 0.68 + drift * 0.32 - 0.28);
+        let incline = surface.y * 0.91 + n.y * 0.09;
+        let snow = smoothstep(0.65, 0.77, incline + rise * 0.0065 + broken * 0.97)
+            * smoothstep(-1., 9., rise + broken * 17.);
+        albedo = mix(albedo, vec3<f32>(0.78, 0.87, 0.97) * (0.97 + broken * 0.41), snow);
+        n = normalize(mix(n, surface, 0.72 * snow));
+    }
 
     let v = normalize(frame.camera_pos.xyz - in.world_pos);
     let nov = max(dot(n, v), 1e-4);
+    if material.motion.w>0. {
+        var lens_out:FsOut;
+        let glass=coated_glass(in.world_pos,normalize(in.normal),in.uv1,v,albedo);
+        lens_out.color=vec4<f32>(apply_fog(glass*mix(0.73,1.,ao),in.world_pos,0.),1.);
+        return lens_out;
+    }
+    if material.motion.x != 0. {
+        var water_out: FsOut;
+        let water = water_light(uv,normalize(in.normal),v,albedo,in.view_depth);
+        let lit = shadow_factor(in.world_pos, normalize(in.normal), in.view_depth, in.clip.xy);
+        water_out.color = vec4<f32>(apply_fog(water*(0.62+0.38*lit),in.world_pos,0.),1.);
+        return water_out;
+    }
+    if material.toon_params.w>0. {
+        var glass_out: FsOut;
+        let glass=window_light(in.uv,in.uv1,normalize(in.normal),v,in.tint_ao.rgb,material.toon_params.w,
+            in.view_depth,base_s.r);
+        glass_out.color=vec4<f32>(apply_fog(glass*in.tint_ao.a,in.world_pos,0.),1.);
+        return glass_out;
+    }
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let diffuse_color = albedo * (1.0 - metallic);
     let a = roughness * roughness;

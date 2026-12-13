@@ -48,6 +48,12 @@ impl BoxCollider {
     pub fn footprint_radius(&self) -> f32 {
         Vec2::new(self.half.x, self.half.z).length()
     }
+    /// Axis-aligned extent of the rotated footprint. Thin walls should only occupy
+    /// the cells they actually cross, even when they span the entire level.
+    fn footprint_extent(&self) -> Vec2 {
+        let (s, c) = self.yaw.sin_cos();
+        Vec2::new(c.abs()*self.half.x + s.abs()*self.half.z, s.abs()*self.half.x + c.abs()*self.half.z)
+    }
     pub fn corners(&self) -> [Vec3; 8] {
         let r = self.rotation();
         let h = self.half;
@@ -108,9 +114,9 @@ impl PhysicsWorld {
         if let Some(rec) = self.recording.as_mut() {
             rec.push(id);
         }
-        let r = b.footprint_radius();
-        let (x0, z0) = cell_of(b.center.x - r, b.center.z - r);
-        let (x1, z1) = cell_of(b.center.x + r, b.center.z + r);
+        let r = b.footprint_extent();
+        let (x0, z0) = cell_of(b.center.x - r.x, b.center.z - r.y);
+        let (x1, z1) = cell_of(b.center.x + r.x, b.center.z + r.y);
         for cx in x0..=x1 {
             for cz in z0..=z1 {
                 self.grid.entry((cx, cz)).or_default().push(id);
@@ -130,9 +136,9 @@ impl PhysicsWorld {
         if b.half == Vec3::ZERO {
             return; // already removed
         }
-        let r = b.footprint_radius();
-        let (x0, z0) = cell_of(b.center.x - r, b.center.z - r);
-        let (x1, z1) = cell_of(b.center.x + r, b.center.z + r);
+        let r = b.footprint_extent();
+        let (x0, z0) = cell_of(b.center.x - r.x, b.center.z - r.y);
+        let (x1, z1) = cell_of(b.center.x + r.x, b.center.z + r.y);
         for cx in x0..=x1 {
             for cz in z0..=z1 {
                 if let Some(v) = self.grid.get_mut(&(cx, cz)) {

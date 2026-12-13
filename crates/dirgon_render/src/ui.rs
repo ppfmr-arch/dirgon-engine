@@ -166,8 +166,8 @@ struct Glyph {
     advance: f32,
 }
 
-const ATLAS: u32 = 2048;
-const BUCKETS: [f32; 7] = [14.0, 18.0, 24.0, 32.0, 44.0, 64.0, 96.0];
+const ATLAS: u32 = 4096;
+const BUCKETS: [f32; 13] = [12.,14.,16.,18.,20.,24.,28.,36.,48.,64.,96.,144.,192.];
 
 struct FontAtlas {
     fonts: Vec<fontdue::Font>,
@@ -498,7 +498,7 @@ impl UiRenderer {
                         Align::Center => pos.x - width * 0.5,
                         Align::Right => pos.x - width,
                     };
-                    let baseline = pos.y + self.atlas.ascent(*font, *size);
+                    let baseline = (pos.y + self.atlas.ascent(*font, *size)).round();
                     let b = FontAtlas::bucket(*size);
                     let scale = size / BUCKETS[b as usize];
                     let passes: &[(Vec2, [f32; 4])] = if *shadow {

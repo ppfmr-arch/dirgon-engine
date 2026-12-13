@@ -551,6 +551,12 @@ impl Host {
         }
     }
 
+    /// Flush messages produced while handling events without an additional
+    /// receive poll or a one-tick delay in fixed-rate servers.
+    pub fn flush_outgoing(&mut self) {
+        self.flush(Instant::now());
+    }
+
     fn flush(&mut self, now: Instant) {
         let keepalive = self.cfg.keepalive;
         let ids: Vec<PeerId> = self.peers.keys().copied().collect();
