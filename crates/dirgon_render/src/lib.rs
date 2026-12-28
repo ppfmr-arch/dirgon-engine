@@ -160,6 +160,36 @@ pub fn white_balance_gains(kelvin: f32) -> Vec3 {
     g / g.dot(Vec3::new(0.2126, 0.7152, 0.0722))
 }
 
+/// Linear fog in world units. RGB is scene-linear and opacity is reached at the far distance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DistanceFog {
+    start: f32,
+    inv_span: f32,
+    color: [f32; 3],
+    opacity: f32,
+}
+
+impl DistanceFog {
+    pub fn new(start: f32, end: f32, color: [f32; 3], opacity: f32) -> Option<Self> {
+        let inv_span = (end - start).recip();
+        (start >= 0. && end.is_finite() && inv_span > 0. && inv_span.is_finite()
+            && color.iter().all(|&v| v.is_finite() && v >= 0.)
+            && (0.0..=1.0).contains(&opacity))
+            .then_some(Self { start, inv_span, color, opacity })
+    }
+}
+
+#[test]
+fn distance_fog_rejects_invalid_ranges_and_colors() {
+    let fog = DistanceFog::new(3., 7., [0.1, 0.3, 1.2], 0.8).unwrap();
+    assert_eq!(fog.inv_span, 0.25);
+    for (a,b) in [(-1.,2.), (2.,2.), (2.,1.), (0.,f32::INFINITY), (0., f32::from_bits(1))] {
+        assert!(DistanceFog::new(a,b,[0.;3],0.).is_none());
+    }
+    assert!(DistanceFog::new(0.,1.,[f32::NAN;3],1.).is_none());
+    assert!(DistanceFog::new(0.,1.,[1.;3],1.5).is_none());
+}
+
 /// Artist-facing lighting / post settings for a frame.
 #[derive(Clone, Debug)]
 pub struct Lighting {
@@ -396,6 +426,8 @@ pub struct Renderer {
     pub config: wgpu::SurfaceConfiguration,
     pub settings: RendererSettings,
     pub adapter_info: wgpu::AdapterInfo,
+    /// Overrides height fog for the 3D passes. Clear to restore the current Lighting settings.
+    pub distance_fog: Option<DistanceFog>,
     res: Resources,
     tracking: Option<TrackedResources>,
 
@@ -1057,6 +1089,7 @@ impl Renderer {
             env_sampler,
             post_sampler,
             environment,
+            distance_fog: None,
             main_pipelines,
             outline_pipelines,
             shadow_pipelines,
@@ -2082,7 +2115,14 @@ impl Renderer {
         // ---- uniforms ----
         let env = &self.environment;
         let sun_e = env.sun_irradiance * lt.sun_intensity;
-        let horizon = self.sky_irradiance(Vec3::new(0.7, 0.15, 0.7).normalize()) * lt.ibl_intensity * Vec3::from(lt.fog_tint);
+        let (fog_color, fog_params) = if let Some(f) = self.distance_fog {
+            // Negative density selects the distance ramp without changing the frame uniform layout.
+            ([f.color[0], f.color[1], f.color[2], -1.], [f.start, f.inv_span, f.opacity, 0.])
+        } else {
+            let horizon = self.sky_irradiance(Vec3::new(0.7, 0.15, 0.7).normalize()) * lt.ibl_intensity * Vec3::from(lt.fog_tint);
+            ([horizon.x, horizon.y, horizon.z, lt.fog_density.max(0.)],
+             [lt.fog_height_falloff, lt.fog_base_height, lt.fog_max_opacity, lt.fog_sun_scatter])
+        };
         let mut cascade_vp = [[[0.0; 4]; 4]; 4];
         let mut cascade_texel = [0.0; 4];
         for (i, c) in cascades.iter().enumerate() {
@@ -2104,8 +2144,8 @@ impl Renderer {
             sun_color: [sun_e.x, sun_e.y, sun_e.z, lt.ibl_intensity],
             cascade_splits: self.settings.cascade_splits,
             cascade_texel,
-            fog_color: [horizon.x, horizon.y, horizon.z, lt.fog_density],
-            fog_params: [lt.fog_height_falloff, lt.fog_base_height, lt.fog_max_opacity, lt.fog_sun_scatter],
+            fog_color,
+            fog_params,
             env_params: [env.env_mips as f32, std::f32::consts::PI / env.env_height as f32, lt.sky_intensity, lt.exposure],
             screen: [w as f32, h as f32, 1.0 / w as f32, 1.0 / h as f32],
             sh,

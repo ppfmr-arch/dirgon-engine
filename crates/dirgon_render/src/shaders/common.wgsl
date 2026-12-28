@@ -12,7 +12,7 @@ struct Frame {
     sun_color: vec4<f32>,       // irradiance rgb; w: IBL intensity
     cascade_splits: vec4<f32>,  // view-space far distance of each cascade
     cascade_texel: vec4<f32>,   // world-space size of one shadow texel per cascade
-    fog_color: vec4<f32>,       // rgb; w: density
+    fog_color: vec4<f32>,       // rgb; w: density, or negative for distance fog
     fog_params: vec4<f32>,      // x: height falloff, y: base height, z: max opacity, w: sun scatter
     env_params: vec4<f32>,      // x: env mip count, y: env texel angle, z: sky intensity, w: exposure
     screen: vec4<f32>,          // w, h, 1/w, 1/h
@@ -140,14 +140,18 @@ fn daylight() -> f32 {
     return select(smoothstep(.52, .98, frame.env_params.z), 0., frame.env_params.z > 4.);
 }
 
-// Exponential height fog integrated along the camera ray.
+// Linear distance fog or exponential height fog along the camera ray.
 fn apply_fog(color: vec3<f32>, world_pos: vec3<f32>, dist_override: f32) -> vec3<f32> {
     let density = frame.fog_color.w;
-    if (density <= 0.0) { return storm(color,world_pos); }
+    if (density == 0.0) { return storm(color,world_pos); }
     let cam = frame.camera_pos.xyz;
     let to_p = world_pos - cam;
     var dist = length(to_p);
     if (dist_override > 0.0) { dist = dist_override; }
+    if (density < 0.0) {
+        let ramp = clamp((dist - frame.fog_params.x) * frame.fog_params.y, 0., 1.);
+        return storm(mix(color, frame.fog_color.rgb, ramp * frame.fog_params.z), world_pos);
+    }
     let dir = to_p / max(length(to_p), 1e-4);
     let falloff = frame.fog_params.x;
     let h0 = cam.y - frame.fog_params.y;
