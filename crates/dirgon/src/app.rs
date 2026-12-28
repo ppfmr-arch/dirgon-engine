@@ -39,7 +39,7 @@ pub struct AppConfig {
     pub auto_cursor: bool,
     /// Start in borderless fullscreen.
     pub fullscreen: bool,
-    /// Play the engine intro ("DIRGON ENGINE", 5.2 s, key, click or tap to skip) before the game starts.
+    /// Opt into the engine intro ("DIRGON ENGINE", 5.2 s, key, click or tap to skip) before the game starts.
     /// `Game::init` runs while the finished title is on screen. Never played in deterministic runs
     /// (`exit_after_frames`) or with `DIRGON_NO_INTRO=1`.
     pub intro: bool,
@@ -57,7 +57,7 @@ impl Default for AppConfig {
             fixed_dt: None,
             auto_cursor: true,
             fullscreen: false,
-            intro: true,
+            intro: false,
         }
     }
 }
@@ -69,15 +69,15 @@ impl AppConfig {
 }
 
 #[test]
-fn normal_launch_has_a_title_but_captures_can_start_at_frame_one() {
+fn intro_is_opt_in_and_never_delays_a_capture() {
     let mut app = AppConfig::default();
+    assert!(!app.play_intro(None));
+    assert!(!app.play_intro(Some("0".as_ref())));
+    app.intro = true;
     assert!(app.play_intro(None));
     assert!(app.play_intro(Some("0".as_ref())));
     assert!(!app.play_intro(Some("1".as_ref())));
     app.exit_after_frames = Some(3);
-    assert!(!app.play_intro(None));
-    app.exit_after_frames = None;
-    app.intro = false;
     assert!(!app.play_intro(None));
 }
 
