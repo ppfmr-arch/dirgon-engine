@@ -442,6 +442,7 @@ impl UiRenderer {
     }
 
     pub fn forget_scene(&mut self) {self.image_groups.remove(&u32::MAX);}
+    pub(super) fn forget_snapshot(&mut self) {self.image_groups.remove(&crate::SNAPSHOT.0);}
     pub fn font_count(&self) -> usize {
         self.atlas.fonts.len()
     }
@@ -699,7 +700,11 @@ impl UiRenderer {
                     pass.set_pipeline(&pipelines[*blend as usize]);
                     bound = Some(*blend);
                 }
-                let group = img.and_then(|t| self.image_groups.get(&t.0)).unwrap_or(&self.white_group);
+                let group = img.and_then(|t| self.image_groups.get(&t.0));
+                if group.is_none() && *img == Some(crate::SNAPSHOT) {
+                    continue;
+                }
+                let group = group.unwrap_or(&self.white_group);
                 pass.set_bind_group(1, group, &[]);
                 pass.draw_indexed(*start..start + count, 0, 0..1);
             }

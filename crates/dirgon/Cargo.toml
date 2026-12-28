@@ -16,3 +16,6 @@ winit.workspace = true
 glam.workspace = true
 log.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+image.workspace = true

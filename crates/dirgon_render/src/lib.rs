@@ -35,6 +35,7 @@ const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const CAPTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const SNAPSHOT: TextureId = TextureId(u32::MAX - 1);
 const CASCADES: usize = 4;
 const BLOOM_LEVELS: usize = 6;
 
@@ -432,6 +433,8 @@ pub struct Renderer {
     ui: ui::UiRenderer,
 
     pending_screenshot: Option<std::path::PathBuf>,
+    pending_snapshot: bool,
+    snapshot: Option<wgpu::TextureView>,
     pub stats: RenderStats,
     /// Frames actually submitted for presentation, excluding dropped surfaces.
     pub presented_frames: u64,
@@ -1043,6 +1046,8 @@ impl Renderer {
             targets,
             ui,
             pending_screenshot: None,
+            pending_snapshot: false,
+            snapshot: None,
             stats: RenderStats::default(),
             presented_frames: 0,
             terrain: None,
@@ -1417,6 +1422,9 @@ impl Renderer {
         if width == 0 || height == 0 {
             return;
         }
+        if (width, height) != self.size() {
+            self.clear_frame_snapshot();
+        }
         self.config.width = width;
         self.config.height = height;
         if let Some(surface) = &self.surface { surface.configure(&self.device, &self.config); }
@@ -1429,6 +1437,25 @@ impl Renderer {
 
     pub fn request_screenshot(&mut self, path: impl Into<std::path::PathBuf>) {
         self.pending_screenshot = Some(path.into());
+    }
+
+    /// Keep the next presented frame (including UI) on the GPU. Repeated requests
+    /// before presentation coalesce. The previous image can still be drawn this frame.
+    pub fn request_frame_snapshot(&mut self) {
+        self.pending_snapshot = true;
+    }
+
+    /// UI-only slot for the most recent snapshot, usable with [`UiFrame::image`].
+    /// Replacement rebinds this same slot. Clearing or resizing makes it inert.
+    pub fn frame_snapshot(&self) -> Option<TextureId> {
+        self.snapshot.as_ref().map(|_| SNAPSHOT)
+    }
+
+    /// Drop the retained image and cancel any outstanding request.
+    pub fn clear_frame_snapshot(&mut self) {
+        self.pending_snapshot = false;
+        self.snapshot = None;
+        self.ui.forget_snapshot();
     }
 
     fn ensure_capacity(&mut self, instances: usize, joints: usize, lines: usize) {
@@ -1571,22 +1598,24 @@ impl Renderer {
         // Presentation and UI use the original drawable, including in captures.
         let (w,h) = self.size();
         // ---- tonemap to swapchain (and optional capture) ----
-        let capture = self.pending_screenshot.take().map(|path| {
-            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+        let screenshot = self.pending_screenshot.take();
+        let snapshot = std::mem::take(&mut self.pending_snapshot);
+        let capture = (snapshot || screenshot.is_some()).then(|| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("capture"),
                 size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: CAPTURE_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
-            });
-            (path, tex)
+            })
         });
+        let cap_view = capture.as_ref().map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
         {
             let mut targets: Vec<(&wgpu::TextureView, &wgpu::RenderPipeline)> = vec![(&surface_view, &self.tonemap_pipeline)];
-            let cap_view = capture.as_ref().map(|(_, t)| t.create_view(&wgpu::TextureViewDescriptor::default()));
             if let Some(v) = &cap_view {
                 targets.push((v, &self.tonemap_capture_pipeline));
             }
@@ -1612,12 +1641,14 @@ impl Renderer {
             let res = &self.res;
             let lookup = |t: TextureId| if t.0 == u32::MAX {
                 Some(self.targets.hdr.clone())
+            } else if t == SNAPSHOT {
+                self.snapshot.clone()
             } else {
                 res.textures.get(t.0 as usize).map(|g| g.view.clone())
             };
             self.ui.render(&self.device, &self.queue, &mut encoder, ui, &views, (w, h), &lookup);
         }
-        let readback = capture.as_ref().map(|(_, tex)| {
+        let readback = screenshot.zip(capture.as_ref()).map(|(path, tex)| {
             let bpr = (w * 4).div_ceil(256) * 256;
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("capture readback"),
@@ -1633,14 +1664,18 @@ impl Renderer {
                 },
                 wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             );
-            (buf, bpr)
+            (path, buf, bpr)
         });
 
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(surface_tex);
         self.presented_frames += 1;
 
-        if let (Some((path, _)), Some((buf, bpr))) = (capture, readback) {
+        if snapshot {
+            self.ui.forget_snapshot();
+            self.snapshot = cap_view;
+        }
+        if let Some((path, buf, bpr)) = readback {
             let slice = buf.slice(..);
             slice.map_async(wgpu::MapMode::Read, |_| {});
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
@@ -2342,7 +2377,8 @@ impl Renderer {
 
         self.present_hdr(encoder, surface_tex, input.ui, lt.bloom_strength != 0.)?;
         stats.cpu_ms = t0.elapsed().as_secs_f32() * 1000.0;
-        stats.texture_mb = self.res.texture_bytes as f32 / 1e6;
+        let held = self.snapshot.as_ref().map_or(0, |s| s.texture().width() * s.texture().height() * 4);
+        stats.texture_mb = (self.res.texture_bytes as f32 + held as f32) / 1e6;
         stats.geometry_mb = self.res.geometry_bytes as f32 / 1e6;
         self.stats = stats;
         Ok(())

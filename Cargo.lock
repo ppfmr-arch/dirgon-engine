@@ -660,6 +660,7 @@ dependencies = [
  "dirgon_physics",
  "dirgon_render",
  "glam",
+ "image",
  "log",
  "winit",
 ]
