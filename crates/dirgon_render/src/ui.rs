@@ -442,7 +442,6 @@ impl UiRenderer {
     }
 
     pub fn forget_scene(&mut self) {self.image_groups.remove(&u32::MAX);}
-    pub(super) fn forget_snapshot(&mut self) {self.image_groups.remove(&crate::SNAPSHOT.0);}
     pub(super) fn forget_texture(&mut self, id: TextureId) {self.image_groups.remove(&id.0);}
     pub fn font_count(&self) -> usize {
         self.atlas.fonts.len()
@@ -702,7 +701,7 @@ impl UiRenderer {
                     bound = Some(*blend);
                 }
                 let group = img.and_then(|t| self.image_groups.get(&t.0));
-                if group.is_none() && *img == Some(crate::SNAPSHOT) {
+                if group.is_none() && img.and_then(crate::FrameSlot::from_id).is_some() {
                     continue;
                 }
                 let group = group.unwrap_or(&self.white_group);

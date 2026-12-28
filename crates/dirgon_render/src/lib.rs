@@ -39,7 +39,25 @@ const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const CAPTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
-const SNAPSHOT: TextureId = TextureId(u32::MAX - 1);
+/// Independent UI references to retained frames. Requests on one frame share storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameSlot {
+    Primary,
+    Secondary,
+}
+
+impl FrameSlot {
+    const ALL: [Self; 2] = [Self::Primary, Self::Secondary];
+
+    fn id(self) -> TextureId {
+        TextureId(u32::MAX - 1 - self as u32)
+    }
+
+    fn from_id(id: TextureId) -> Option<Self> {
+        Self::ALL.into_iter().find(|slot| slot.id() == id)
+    }
+}
+
 const CASCADES: usize = 4;
 const BLOOM_LEVELS: usize = 6;
 
@@ -440,8 +458,8 @@ pub struct Renderer {
     ui: ui::UiRenderer,
 
     pending_screenshot: Option<std::path::PathBuf>,
-    pending_snapshot: bool,
-    snapshot: Option<wgpu::TextureView>,
+    pending_snapshots: [bool; 2],
+    snapshots: [Option<wgpu::TextureView>; 2],
     gpu_timer: Option<timing::Timer>,
     pub stats: RenderStats,
     /// Frames actually submitted for presentation, excluding dropped surfaces.
@@ -1056,8 +1074,8 @@ impl Renderer {
             targets,
             ui,
             pending_screenshot: None,
-            pending_snapshot: false,
-            snapshot: None,
+            pending_snapshots: [false; 2],
+            snapshots: [None, None],
             stats: RenderStats::default(),
             presented_frames: 0,
             terrain: None,
@@ -1434,7 +1452,7 @@ impl Renderer {
             return;
         }
         if (width, height) != self.size() {
-            self.clear_frame_snapshot();
+            for slot in FrameSlot::ALL { self.clear_frame_snapshot_at(slot); }
         }
         self.config.width = width;
         self.config.height = height;
@@ -1453,20 +1471,32 @@ impl Renderer {
     /// Keep the next presented frame (including UI) on the GPU. Repeated requests
     /// before presentation coalesce. The previous image can still be drawn this frame.
     pub fn request_frame_snapshot(&mut self) {
-        self.pending_snapshot = true;
+        self.request_frame_snapshot_at(FrameSlot::Primary);
+    }
+
+    pub fn request_frame_snapshot_at(&mut self, slot: FrameSlot) {
+        self.pending_snapshots[slot as usize] = true;
     }
 
     /// UI-only slot for the most recent snapshot, usable with [`UiFrame::image`].
     /// Replacement rebinds this same slot. Clearing or resizing makes it inert.
     pub fn frame_snapshot(&self) -> Option<TextureId> {
-        self.snapshot.as_ref().map(|_| SNAPSHOT)
+        self.frame_snapshot_at(FrameSlot::Primary)
+    }
+
+    pub fn frame_snapshot_at(&self, slot: FrameSlot) -> Option<TextureId> {
+        self.snapshots[slot as usize].as_ref().map(|_| slot.id())
     }
 
     /// Drop the retained image and cancel any outstanding request.
     pub fn clear_frame_snapshot(&mut self) {
-        self.pending_snapshot = false;
-        self.snapshot = None;
-        self.ui.forget_snapshot();
+        self.clear_frame_snapshot_at(FrameSlot::Primary);
+    }
+
+    pub fn clear_frame_snapshot_at(&mut self, slot: FrameSlot) {
+        self.pending_snapshots[slot as usize] = false;
+        self.snapshots[slot as usize] = None;
+        self.ui.forget_texture(slot.id());
     }
 
     fn ensure_capacity(&mut self, instances: usize, joints: usize, lines: usize) {
@@ -1610,8 +1640,8 @@ impl Renderer {
         let (w,h) = self.size();
         // ---- tonemap to swapchain (and optional capture) ----
         let screenshot = self.pending_screenshot.take();
-        let snapshot = std::mem::take(&mut self.pending_snapshot);
-        let capture = (snapshot || screenshot.is_some()).then(|| {
+        let pending = std::mem::take(&mut self.pending_snapshots);
+        let capture = (pending.contains(&true) || screenshot.is_some()).then(|| {
             self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("capture"),
                 size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -1652,8 +1682,8 @@ impl Renderer {
             let res = &self.res;
             let lookup = |t: TextureId| if t.0 == u32::MAX {
                 Some(self.targets.hdr.clone())
-            } else if t == SNAPSHOT {
-                self.snapshot.clone()
+            } else if let Some(slot) = FrameSlot::from_id(t) {
+                self.snapshots[slot as usize].clone()
             } else {
                 res.textures.get(t.0 as usize).map(|g| g.view.clone())
             };
@@ -1685,9 +1715,11 @@ impl Renderer {
         self.queue.present(surface_tex);
         self.presented_frames += 1;
 
-        if snapshot {
-            self.ui.forget_snapshot();
-            self.snapshot = cap_view;
+        for slot in FrameSlot::ALL {
+            if pending[slot as usize] {
+                self.ui.forget_texture(slot.id());
+                self.snapshots[slot as usize] = cap_view.clone();
+            }
         }
         if let Some((path, buf, bpr)) = readback {
             let slice = buf.slice(..);
@@ -2400,7 +2432,14 @@ impl Renderer {
 
         self.present_hdr(encoder, surface_tex, input.ui, lt.bloom_strength != 0.)?;
         stats.cpu_ms = t0.elapsed().as_secs_f32() * 1000.0;
-        let held = self.snapshot.as_ref().map_or(0, |s| s.texture().width() * s.texture().height() * 4);
+        // Both slots can reference the same capture.
+        let count = if self.snapshots[0] == self.snapshots[1] {
+            usize::from(self.snapshots[0].is_some())
+        } else {
+            self.snapshots.iter().flatten().count()
+        };
+        let (w, h) = self.size();
+        let held = count as u64 * w as u64 * h as u64 * 4;
         stats.texture_mb = (self.res.texture_bytes as f32 + held as f32) / 1e6;
         stats.geometry_mb = self.res.geometry_bytes as f32 / 1e6;
         self.stats = stats;
