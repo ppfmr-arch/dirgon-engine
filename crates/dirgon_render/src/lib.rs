@@ -5,6 +5,8 @@ mod ident;
 pub use ident::Ident;
 mod obscurance;
 mod resolution;
+mod timing;
+pub use timing::GpuTimings;
 mod uploads;
 pub use uploads::UploadGroup;
 mod optic;
@@ -57,6 +59,8 @@ pub struct RendererSettings {
     pub texture_limit: u32,
     pub shadow_resolution: u32,
     pub vsync: bool,
+    /// Measure GPU work with encoder timestamps when the adapter supports them.
+    pub gpu_timing: bool,
     /// View-space far distance of each shadow cascade (metres).
     pub cascade_splits: [f32; 4],
     /// Parts whose bounding radius / distance is below this are skipped (small-detail culling).
@@ -81,6 +85,7 @@ impl Default for RendererSettings {
             texture_limit: 2048,
             shadow_resolution: 2048,
             vsync: true,
+            gpu_timing: false,
             cascade_splits: [10.0, 30.0, 85.0, 220.0],
             detail_cull: 0.004,
             far_shadow_min_radius: 0.6,
@@ -437,6 +442,7 @@ pub struct Renderer {
     pending_screenshot: Option<std::path::PathBuf>,
     pending_snapshot: bool,
     snapshot: Option<wgpu::TextureView>,
+    gpu_timer: Option<timing::Timer>,
     pub stats: RenderStats,
     /// Frames actually submitted for presentation, excluding dropped surfaces.
     pub presented_frames: u64,
@@ -533,6 +539,7 @@ impl Renderer {
         log::info!("GPU: {} ({:?}, driver {} {})", adapter_info.name, adapter_info.backend, adapter_info.driver, adapter_info.driver_info);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("dirgon device"),
+            required_features: timing::features(settings.gpu_timing, adapter.features()),
             required_limits: adapter.limits(),
             ..Default::default()
         }))
@@ -986,6 +993,7 @@ impl Renderer {
         let ui = ui::UiRenderer::new(&device, config.format, CAPTURE_FORMAT, &res.textures[res.white_srgb.0 as usize].view);
 
         Ok(Self {
+            gpu_timer: timing::Timer::new(&device, queue.get_timestamp_period()),
             device,
             queue,
             #[cfg(target_os = "android")]
@@ -1651,6 +1659,9 @@ impl Renderer {
             };
             self.ui.render(&self.device, &self.queue, &mut encoder, ui, &views, (w, h), &lookup);
         }
+        if let Some(timer) = &mut self.gpu_timer {
+            timer.end(&mut encoder);
+        }
         let readback = screenshot.zip(capture.as_ref()).map(|(path, tex)| {
             let bpr = (w * 4).div_ceil(256) * 256;
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1704,6 +1715,12 @@ impl Renderer {
         }
 
         Ok(())
+    }
+
+    /// Completed GPU timings from scene passes through UI, excluding screenshot readback.
+    /// Returns None if disabled or unsupported. A sample may arrive several frames late.
+    pub fn gpu_timings(&self) -> Option<GpuTimings> {
+        self.gpu_timer.as_ref().map(|timer| timer.stats)
     }
 
     pub fn render(&mut self, input: &FrameInput) -> Result<()> {
@@ -2156,6 +2173,9 @@ impl Renderer {
         self.queue.write_buffer(&self.targets.tonemap.1, 0, bytemuck::bytes_of(&tp));
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        if let Some(timer) = &mut self.gpu_timer {
+            timer.begin(&mut encoder);
+        }
 
         // ---- shadow cascades ----
         for c in 0..CASCADES {

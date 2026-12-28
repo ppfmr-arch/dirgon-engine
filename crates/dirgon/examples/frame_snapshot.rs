@@ -7,6 +7,7 @@ struct Check;
 impl Game for Check {
     fn init(&mut self, e: &mut Engine) -> anyhow::Result<()> {
         assert_eq!(e.renderer.frame_snapshot(), None);
+        assert!(e.renderer.gpu_timings().is_none());
         Ok(())
     }
 

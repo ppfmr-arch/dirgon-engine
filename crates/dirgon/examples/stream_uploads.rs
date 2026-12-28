@@ -116,6 +116,15 @@ impl Game for Check {
                 assert_eq!(self.base, measured);
                 println!("texture and geometry MB after release {measured:?}");
             }
+            32 => match r.gpu_timings() {
+                Some(t) => {
+                    assert!(t.samples > 0 && t.samples <= r.presented_frames);
+                    assert!(t.total_ms >= t.max_ms && t.max_ms > 0.0 && t.total_ms.is_finite());
+                    assert_eq!(t.invalid, 0);
+                    println!("completed GPU samples {t:?}");
+                }
+                None => println!("encoder timestamps unavailable"),
+            },
             _ => {}
         }
         if let Some((ids, _)) = &self.live {
@@ -141,7 +150,11 @@ fn main() -> anyhow::Result<()> {
         AppConfig {
             width: 320,
             height: 180,
-            exit_after_frames: Some(5),
+            renderer: dirgon_render::RendererSettings {
+                gpu_timing: true,
+                ..Default::default()
+            },
+            exit_after_frames: Some(32),
             screenshots: vec![(2, path(2)), (3, path(3))],
             ..Default::default()
         },
