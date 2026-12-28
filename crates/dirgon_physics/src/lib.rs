@@ -1,7 +1,10 @@
-//! Dirgon physics: static collision world (yaw-oriented boxes in a uniform grid), ray casts,
+//! Dirgon physics: static collision world (yaw boxes and vertical prisms in a uniform grid), ray casts,
 //! and a kinematic character controller with step-up, ground snapping and slide.
 
+mod prism;
 pub mod vehicle;
+
+use prism::Prism;
 
 use std::collections::HashMap;
 
@@ -25,16 +28,15 @@ impl BoxCollider {
         Quat::from_rotation_y(self.yaw)
     }
     fn to_local(&self, p: Vec3) -> Vec3 {
-        let d = p - self.center;
-        let (s, c) = self.yaw.sin_cos();
-        // inverse yaw rotation
-        Vec3::new(c * d.x - s * d.z, d.y, s * d.x + c * d.z)
+        self.dir_to_local(p - self.center)
     }
     fn dir_to_local(&self, d: Vec3) -> Vec3 {
+        if self.yaw == 0.0 { return d; }
         let (s, c) = self.yaw.sin_cos();
         Vec3::new(c * d.x - s * d.z, d.y, s * d.x + c * d.z)
     }
     fn dir_to_world(&self, d: Vec3) -> Vec3 {
+        if self.yaw == 0.0 { return d; }
         let (s, c) = self.yaw.sin_cos();
         Vec3::new(c * d.x + s * d.z, d.y, -s * d.x + c * d.z)
     }
@@ -50,7 +52,7 @@ impl BoxCollider {
     }
     /// Axis-aligned extent of the rotated footprint. Thin walls should only occupy
     /// the cells they actually cross, even when they span the entire level.
-    fn footprint_extent(&self) -> Vec2 {
+    pub fn footprint_extent(&self) -> Vec2 {
         let (s, c) = self.yaw.sin_cos();
         Vec2::new(c.abs()*self.half.x + s.abs()*self.half.z, s.abs()*self.half.x + c.abs()*self.half.z)
     }
@@ -86,6 +88,8 @@ pub struct PhysicsWorld {
     /// Moving obstacles (vehicles) refreshed by the game every frame; tested linearly.
     pub dynamic: Vec<BoxCollider>,
     grid: HashMap<(i32, i32), Vec<u32>>,
+    /// Only bounds with a non-rectangular footprint have a narrow phase.
+    prisms: HashMap<u32, Prism>,
     pub ground_height: f32,
     pub gravity: f32,
     /// Removed box ids, reused by `add_box`.
@@ -106,7 +110,7 @@ fn cell_of(x: f32, z: f32) -> (i32, i32) {
 
 impl PhysicsWorld {
     pub fn new() -> Self {
-        Self { boxes: Vec::new(), dynamic: Vec::new(), grid: HashMap::new(), ground_height: 0.0, gravity: -19.0, free_ids: Vec::new(), recording: None }
+        Self { boxes: Vec::new(), dynamic: Vec::new(), grid: HashMap::new(), prisms: HashMap::new(), ground_height: 0.0, gravity: -19.0, free_ids: Vec::new(), recording: None }
     }
 
     pub fn add_box(&mut self, b: BoxCollider) -> u32 {
@@ -119,7 +123,13 @@ impl PhysicsWorld {
         let (x1, z1) = cell_of(b.center.x + r.x, b.center.z + r.y);
         for cx in x0..=x1 {
             for cz in z0..=z1 {
-                self.grid.entry((cx, cz)).or_default().push(id);
+                // Preserve contact order even when a moving platform reuses an old ID.
+                let ids = self.grid.entry((cx, cz)).or_default();
+                if ids.last().is_some_and(|&last| last > id) {
+                    ids.insert(ids.partition_point(|&i| i < id), id);
+                } else {
+                    ids.push(id);
+                }
             }
         }
         if (id as usize) < self.boxes.len() {
@@ -128,6 +138,39 @@ impl PhysicsWorld {
             self.boxes.push(b);
         }
         id
+    }
+
+    /// Extrude the convex hull of unsorted local XZ points between the box's
+    /// bottom and top. Points are relative to the centre, scaled before yaw.
+    /// A degenerate hull retains its bounding box as a conservative fallback.
+    pub fn add_prism(&mut self, b: BoxCollider, points: &[Vec2]) -> u32 {
+        let id = self.add_box(b);
+        if let Some(shape) = Prism::new(points) {
+            self.prisms.insert(id, shape);
+        }
+        id
+    }
+
+    /// Translate an indexed collider, preserving its ID and streaming group.
+    pub fn move_box(&mut self, id: u32, center: Vec3) {
+        let Some(&b) = self.boxes.get(id as usize) else { return };
+        if b.half == Vec3::ZERO || b.center == center { return; }
+        let r = b.footprint_extent();
+        let cells = |p: Vec3| (cell_of(p.x-r.x, p.z-r.y), cell_of(p.x+r.x, p.z+r.y));
+        if cells(b.center) == cells(center) {
+            self.boxes[id as usize].center = center;
+        } else {
+            // remove_box pushes the ID onto the same free list that add_box pops.
+            let prism = self.prisms.remove(&id);
+            self.remove_box(id);
+            let group = self.recording.take();
+            let reused = self.add_box(BoxCollider { center, ..b });
+            debug_assert_eq!(reused, id);
+            self.recording = group;
+            if let Some(shape) = prism {
+                self.prisms.insert(id, shape);
+            }
+        }
     }
 
     /// Remove a static box (its id may be reused by a later `add_box`).
@@ -150,6 +193,7 @@ impl PhysicsWorld {
             }
         }
         self.boxes[id as usize] = BoxCollider { center: Vec3::new(0.0, -1.0e6, 0.0), half: Vec3::ZERO, yaw: 0.0, tag: 0 };
+        self.prisms.remove(&id);
         self.free_ids.push(id);
     }
 
@@ -175,8 +219,9 @@ impl PhysicsWorld {
 
     /// Ray cast against static boxes, moving obstacles and the ground plane.
     pub fn raycast(&self, origin: Vec3, dir: Vec3, max_dist: f32, radius: f32) -> Option<RayHit> {
-        let mut best = self.raycast_static(origin, dir, max_dist, radius);
         let dir = dir.normalize_or_zero();
+        if dir == Vec3::ZERO { return None; }
+        let mut best = self.raycast_static(origin, dir, max_dist, radius);
         for (i, b) in self.dynamic.iter().enumerate() {
             let limit = best.map(|h| h.distance).unwrap_or(max_dist);
             if let Some((t, n)) = ray_box(b, origin, dir, limit, radius) {
@@ -200,39 +245,116 @@ impl PhysicsWorld {
                 best = Some(RayHit { distance: t, point: origin + dir * t, normal: Vec3::Y, collider: None });
             }
         }
-        // Walk the grid along the ray's XZ bounding box (rays here are short: camera, probes).
-        let end = origin + dir * max_dist;
-        let pad = Vec2::splat(radius + 0.01);
-        let min = Vec2::new(origin.x.min(end.x), origin.z.min(end.z)) - pad;
-        let max = Vec2::new(origin.x.max(end.x), origin.z.max(end.z)) + pad;
-        let mut cands = Vec::new();
-        self.query(min, max, &mut cands);
-        for id in cands {
-            let b = &self.boxes[id as usize];
-            let limit = best.map(|h| h.distance).unwrap_or(max_dist);
-            if let Some((t, n)) = ray_box(b, origin, dir, limit, radius) {
-                best = Some(RayHit { distance: t, point: origin + dir * t, normal: n, collider: Some(id) });
+        // Traverse strips of the grid along the longer projected axis. A cell may
+        // repeat a box, so break exact ties by greatest id, as in sorted queries.
+        let mut limit = best.map_or(max_dist, |h| h.distance);
+        let end = origin + dir * limit;
+        let ymin = origin.y.min(end.y) - radius - 0.001;
+        let ymax = origin.y.max(end.y) + radius + 0.001;
+        // A yaw box inflated in local space grows up to sqrt(2)*radius on X/Z.
+        let margin = radius * std::f32::consts::SQRT_2 + 0.01;
+        let swapped = dir.z.abs() > dir.x.abs();
+        let project = |p: Vec3| {
+            if swapped {
+                Vec2::new(p.z, p.x)
+            } else {
+                Vec2::new(p.x, p.z)
+            }
+        };
+        let a = project(origin);
+        let d = project(dir);
+        let b = project(end);
+        let cell = |x: f32| (x / CELL).floor() as i32;
+        let first = cell(a.x - margin.copysign(d.x));
+        let last = cell(b.x + margin.copysign(d.x));
+        let sign = if d.x.is_sign_negative() { -1 } else { 1 };
+        for n in 0..=first.abs_diff(last) {
+            let row = first + sign * n as i32;
+            let (z0, z1) = if first == last || d.x.abs() < 1e-7 {
+                (a.y, b.y)
+            } else {
+                let near = (row + i32::from(sign < 0)) as f32 * CELL;
+                let t0 = (near - margin.copysign(d.x) - a.x) / d.x;
+                if t0 > limit {
+                    break;
+                }
+                let t1 = (near + (CELL + margin).copysign(d.x) - a.x) / d.x;
+                (a.y + d.y * t0.max(0.), a.y + d.y * t1.min(limit))
+            };
+            for col in cell(z0.min(z1) - margin)..=cell(z0.max(z1) + margin) {
+                let key = if swapped { (col, row) } else { (row, col) };
+                let Some(ids) = self.grid.get(&key) else {
+                    continue;
+                };
+                for &id in ids {
+                    let b = &self.boxes[id as usize];
+                    if b.top() < ymin || b.bottom() > ymax {
+                        continue;
+                    }
+                    if let Some((t, normal)) = ray_shape(b, origin, dir, limit, radius, || self.prisms.get(&id)) {
+                        if t == limit && best.is_some_and(|h| h.collider >= Some(id)) {
+                            continue;
+                        }
+                        limit = t;
+                        best = Some(RayHit {
+                            distance: t,
+                            point: origin + dir * t,
+                            normal,
+                            collider: Some(id),
+                        });
+                    }
+                }
             }
         }
         best
     }
 
+    /// Broad phase only. Spanning boxes may repeat, so use this for extrema and overlap tests.
+    pub fn nearby(&self, min: Vec2, max: Vec2) -> impl Iterator<Item = &BoxCollider> {
+        self.nearby_indexed(min, max).map(|(_, b)| b)
+    }
+
+    /// Like nearby, with the static ID (u32::MAX for moving boxes).
+    pub fn nearby_indexed(&self, min: Vec2, max: Vec2) -> impl Iterator<Item = (u32, &BoxCollider)> {
+        let (x0, z0) = cell_of(min.x, min.y);
+        let (x1, z1) = cell_of(max.x, max.y);
+        let cells =
+            (x0..=x1).flat_map(move |x| (z0..=z1).filter_map(move |z| self.grid.get(&(x, z))));
+        cells
+            .flatten()
+            .map(|&id| (id, &self.boxes[id as usize]))
+            .chain(self.dynamic.iter().map(|b| (u32::MAX, b)))
+    }
+
+    pub fn is_prism(&self, id: u32) -> bool {
+        self.prisms.contains_key(&id)
+    }
+
+    /// XZ-only disk query for a static collider, including its exact convex footprint.
+    pub fn footprint_overlaps(&self, id: u32, pos: Vec3, radius: f32) -> bool {
+        self.boxes.get(id as usize).is_some_and(|b| {
+            b.half != Vec3::ZERO && self.disk_overlaps(id, b, pos, radius)
+        })
+    }
+
+    fn disk_overlaps(&self, id: u32, b: &BoxCollider, pos: Vec3, radius: f32) -> bool {
+        let l = b.to_local(pos);
+        let dx = (l.x.abs() - b.half.x).max(0.0);
+        let dz = (l.z.abs() - b.half.z).max(0.0);
+        let d2 = dx * dx + dz * dz;
+        (d2 == 0.0 || d2 < radius * radius)
+            && self.prisms.get(&id).is_none_or(|p| p.push(l, radius).is_some())
+    }
+
     /// Highest walkable surface under a vertical cylinder footprint that is not above `max_y`.
     pub fn ground_under(&self, pos: Vec3, radius: f32, max_y: f32) -> f32 {
         let mut g = self.ground_height;
-        let mut cands = Vec::new();
-        self.query(Vec2::new(pos.x, pos.z) - radius, Vec2::new(pos.x, pos.z) + radius, &mut cands);
-        for id in cands {
-            let b = &self.boxes[id as usize];
+        let at = Vec2::new(pos.x, pos.z);
+        for (id, b) in self.nearby_indexed(at - radius, at + radius) {
             let top = b.top();
-            if top <= max_y && top > g {
-                let l = b.to_local(pos);
-                let dx = (l.x.abs() - b.half.x).max(0.0);
-                let dz = (l.z.abs() - b.half.z).max(0.0);
-                // Count as support if the centre is over it, or most of the foot is.
-                if dx * dx + dz * dz < (radius * 0.5) * (radius * 0.5) {
-                    g = top;
-                }
+            // Count as support if the centre is over it, or most of the foot is.
+            if top <= max_y && top > g && self.disk_overlaps(id, b, pos, radius * 0.5) {
+                g = top;
             }
         }
         g
@@ -244,11 +366,20 @@ impl PhysicsWorld {
         let mut contact = None;
         let mut cands = Vec::new();
         for _ in 0..4 {
-            self.query(Vec2::new(pos.x, pos.z) - radius - 0.1, Vec2::new(pos.x, pos.z) + radius + 0.1, &mut cands);
+            let at = Vec2::new(pos.x, pos.z);
+            let min = at - radius - 0.1;
+            let max = at + radius + 0.1;
+            let key = cell_of(min.x, min.y);
+            let ids = if key == cell_of(max.x, max.y) {
+                self.grid.get(&key).map_or(&[][..], Vec::as_slice)
+            } else {
+                self.query(min, max, &mut cands);
+                &cands[..]
+            };
             let mut moved = false;
-            let dyn_ids = (0..self.dynamic.len()).map(|i| u32::MAX - i as u32);
-            for id in cands.iter().copied().chain(dyn_ids) {
-                let b = if id > u32::MAX - 4096 { &self.dynamic[(u32::MAX - id) as usize] } else { &self.boxes[id as usize] };
+            for (id, b) in ids.iter().map(|&id| (id, &self.boxes[id as usize]))
+                .chain(self.dynamic.iter().map(|b| (u32::MAX, b)))
+            {
                 if b.top() <= y0 || b.bottom() >= y1 {
                     continue;
                 }
@@ -261,7 +392,10 @@ impl PhysicsWorld {
                 if d2 >= radius * radius {
                     continue;
                 }
-                let push_local = if d2 > 1e-10 {
+                let push_local = if let Some(prism) = self.prisms.get(&id) {
+                    let Some(offset) = prism.push(l, radius) else { continue };
+                    offset
+                } else if d2 > 1e-10 {
                     let d = d2.sqrt();
                     Vec3::new(dx / d, 0.0, dz / d) * (radius - d)
                 } else {
@@ -286,20 +420,12 @@ impl PhysicsWorld {
         contact
     }
 
-    /// True if an upright cylinder of `radius` spanning [y0, y1] overlaps any static box
+    /// True if an upright cylinder of `radius` spanning [y0, y1] overlaps any static or dynamic box
     /// (e.g. "is there head room to stand up from a crouch?").
     pub fn cylinder_blocked(&self, pos: Vec3, radius: f32, y0: f32, y1: f32) -> bool {
-        let mut cands = Vec::new();
-        self.query(Vec2::new(pos.x, pos.z) - radius, Vec2::new(pos.x, pos.z) + radius, &mut cands);
-        cands.iter().any(|&id| {
-            let b = &self.boxes[id as usize];
-            if b.top() <= y0 || b.bottom() >= y1 {
-                return false;
-            }
-            let l = b.to_local(pos);
-            let dx = (l.x.abs() - b.half.x).max(0.0);
-            let dz = (l.z.abs() - b.half.z).max(0.0);
-            dx * dx + dz * dz < radius * radius
+        let at = Vec2::new(pos.x, pos.z);
+        self.nearby_indexed(at - radius, at + radius).any(|(id, b)| {
+            b.top() > y0 && b.bottom() < y1 && self.disk_overlaps(id, b, pos, radius)
         })
     }
 
@@ -307,8 +433,21 @@ impl PhysicsWorld {
     pub fn debug_lines(&self, center: Vec3, range: f32, mut line: impl FnMut(Vec3, Vec3)) {
         const EDGES: [(usize, usize); 12] =
             [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
-        for b in &self.boxes {
+        for (id, b) in self.boxes.iter().chain(&self.dynamic).enumerate() {
             if (b.center - center).length() - b.footprint_radius() > range {
+                continue;
+            }
+            if let Some(prism) = self.prisms.get(&(id as u32)) {
+                let at = |v: Vec2| b.center + b.dir_to_world(Vec3::new(v.x, 0., v.y));
+                let dy = Vec3::Y * b.half.y;
+                let mut previous = at(prism.0.last().unwrap().start);
+                for edge in &prism.0 {
+                    let p = at(edge.start);
+                    line(previous + dy, p + dy);
+                    line(previous - dy, p - dy);
+                    line(p - dy, p + dy);
+                    previous = p;
+                }
                 continue;
             }
             let c = b.corners();
@@ -321,6 +460,15 @@ impl PhysicsWorld {
 
 /// Slab test of a ray against a yaw box inflated by `radius`. Returns (t, world normal).
 pub fn ray_box(b: &BoxCollider, origin: Vec3, dir: Vec3, max_t: f32, radius: f32) -> Option<(f32, Vec3)> {
+    ray_shape(b, origin, dir, max_t, radius, || None)
+}
+
+// Delay the sparse lookup until after clipping to the broad box. Its entry is
+// allowed to be behind the origin when a ray starts in an empty prism corner.
+fn ray_shape<'a>(
+    b: &BoxCollider, origin: Vec3, dir: Vec3, max_t: f32, radius: f32,
+    footprint: impl FnOnce() -> Option<&'a Prism>,
+) -> Option<(f32, Vec3)> {
     let o = b.to_local(origin);
     let d = b.dir_to_local(dir);
     let h = b.half + Vec3::splat(radius);
@@ -351,6 +499,26 @@ pub fn ray_box(b: &BoxCollider, origin: Vec3, dir: Vec3, max_t: f32, radius: f32
             if tmin > tmax {
                 return None;
             }
+        }
+    }
+    if let Some(prism) = footprint() {
+        for edge in &prism.0 {
+            let offset = (Vec2::new(o.x, o.z) - edge.start).dot(edge.normal) - radius;
+            let rate = Vec2::new(d.x, d.z).dot(edge.normal);
+            if rate.abs() < 1e-8 {
+                if offset > 0.0 { return None; }
+                continue;
+            }
+            let t = -offset / rate;
+            if rate < 0.0 {
+                if t > tmin {
+                    tmin = t;
+                    n_local = Vec3::new(edge.normal.x, 0.0, edge.normal.y);
+                }
+            } else {
+                tmax = tmax.min(t);
+            }
+            if tmin > tmax { return None; }
         }
     }
     if n_local == Vec3::ZERO {
@@ -491,6 +659,42 @@ mod tests {
     }
 
     #[test]
+    fn moving_registered_box_reindexes_without_rejoining_its_streaming_group() {
+        let mut w = PhysicsWorld::new();
+        w.recording = Some(vec![]);
+        let id = w.add_box(BoxCollider {
+            center: Vec3::Y, half: Vec3::new(2., 0.5, 1.), yaw: 0.81, tag: 9,
+        });
+        w.move_box(id, Vec3::Y * 2.);
+        assert_eq!(w.ground_under(Vec3::ZERO, 0.32, 3.), 2.5);
+        let end = Vec3::new(3. * CELL, 4., -5. * CELL);
+        w.move_box(id, end);
+        assert_eq!(w.ground_under(Vec3::ZERO, 0.32, 6.), 0.);
+        assert_eq!(w.ground_under(end, 0.32, 6.), 4.5);
+        assert_eq!(w.recording.as_deref(), Some(&[id][..]));
+        w.remove_box(id);
+        assert!(!w.cylinder_blocked(end, 0.32, 3., 5.));
+    }
+
+    #[test]
+    fn moving_deck_supports_feet_and_blocks_rays_and_headroom() {
+        let mut w = PhysicsWorld::new();
+        w.dynamic.push(BoxCollider::from_min_max(Vec3::new(-1., 1., -2.), Vec3::new(1., 1.5, 2.)));
+        let p = Vec3::ZERO;
+        assert!(w.raycast(w.dynamic[0].center, Vec3::ZERO, 1., 0.).is_none());
+        assert_eq!(w.ground_under(p, 0.32, 1.6), 1.5);
+        assert_eq!(w.ground_under(p, 0.32, 1.4), 0.);
+        assert!(w.cylinder_blocked(p, 0.32, 0.9, 1.1));
+        assert_eq!(w.raycast(p, Vec3::Y, 2., 0.).unwrap().distance, 1.);
+        let mut side = Vec3::X * 1.1;
+        assert!(w.depenetrate_cylinder(&mut side, 0.32, 1., 2.).is_some());
+        assert!((side.x - 1.32).abs() < 0.001);
+        w.dynamic[0].center.x += 3.;
+        assert!(!w.cylinder_blocked(p, 0.32, 0.9, 1.1));
+        assert_eq!(w.ground_under(p, 0.32, 1.6), 0.);
+    }
+
+    #[test]
     fn walks_into_wall_and_stops() {
         let w = world_with_wall();
         let mut c = CharacterController::new(Vec3::ZERO);
@@ -501,6 +705,19 @@ mod tests {
         }
         assert!(c.position.x <= 2.0 - c.radius + 1e-3, "x = {}", c.position.x);
         assert!(c.grounded);
+    }
+
+    #[test]
+    fn footprint_on_cell_boundary() {
+        let mut w = PhysicsWorld::new();
+        let edge = Vec3::new(CELL, 0., -CELL);
+        let b = BoxCollider { center: edge, half: Vec3::splat(0.3), yaw: 0.35, tag: 0 };
+        let id = w.add_box(b);
+        w.dynamic.push(BoxCollider { center: edge + Vec3::Y, ..b });
+        assert_eq!(w.ground_under(edge, 0.03, 0.4), 0.3);
+        assert_eq!(w.ground_under(edge, 0.03, 1.4), 1.3);
+        w.remove_box(id);
+        assert_eq!(w.ground_under(edge, 0.03, 0.4), 0.0);
     }
 
     #[test]
@@ -550,6 +767,99 @@ mod tests {
         assert!(w.cylinder_blocked(Vec3::ZERO, 0.3, 0.4, 1.8));
         assert!(!w.cylinder_blocked(Vec3::ZERO, 0.3, 0.4, 1.2));
         assert!(!w.cylinder_blocked(Vec3::new(5.0, 0.0, 0.0), 0.3, 0.4, 1.8));
+    }
+
+    #[test]
+    fn single_cell_contacts_match_seam_after_reinserting_old_id() {
+        let trial = |x: f32| {
+            let mut w = PhysicsWorld::new();
+            let at = Vec3::new(x, 1., 4.);
+            let first = w.add_box(BoxCollider::from_min_max(
+                at - 1.,
+                at + Vec3::new(-0.1, 1., 1.),
+            ));
+            w.add_box(BoxCollider::from_min_max(
+                at - 1.,
+                at + Vec3::new(1., 1., -0.1),
+            ));
+            w.move_box(first, at - Vec3::X * 23.);
+            w.move_box(first, at - Vec3::X * 0.55);
+            let mut p = at;
+            let normal = w.depenetrate_cylinder(&mut p, 0.35, 0., 2.);
+            (p - at, normal)
+        };
+        let (center, n) = trial(4.);
+        let (seam, other) = trial(8.);
+        assert!(center.distance(seam) < 1e-5 && center.z > 0.24);
+        assert_eq!(n, other);
+    }
+
+    #[test]
+    fn grid_cast_agrees_with_brute_force_across_seams_and_ties() {
+        let mut w = PhysicsWorld::new();
+        w.ground_height = -200.;
+        let mut state = 37_u32;
+        let mut sample = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state as f32 / u32::MAX as f32 * 2. - 1.
+        };
+        for _ in 0..140 {
+            let center = Vec3::new(sample() * 52., sample() * 7., sample() * 52.);
+            let half = Vec3::new(sample().abs() * 9., 2., sample().abs() * 3.) + 0.01;
+            w.add_box(BoxCollider {
+                center,
+                half,
+                yaw: sample() * 3.,
+                tag: 0,
+            });
+        }
+        for i in 0..2400 {
+            let at = Vec3::new(sample() * 66., sample() * 9., sample() * 66.);
+            let dir = match i % 11 {
+                0 => -Vec3::X,
+                1 => Vec3::Z,
+                2 => -Vec3::Y,
+                3 => Vec3::new(1., 0., -1.),
+                _ => Vec3::new(sample(), sample() * 0.16, sample()),
+            };
+            let max = sample().abs() * 123.;
+            let r = if i % 4 == 0 { 0. } else { sample().abs() * 0.7 };
+            let mut nearest = None;
+            let mut t = max;
+            for (j, b) in w.boxes.iter().enumerate() {
+                if let Some((d, n)) = ray_box(b, at, dir.normalize_or_zero(), t, r) {
+                    t = d;
+                    nearest = Some((j as u32, d, n));
+                }
+            }
+            let hit = w.raycast_static(at, dir, max, r);
+            assert_eq!(
+                hit.map(|h| (h.collider.unwrap(), h.distance, h.normal)),
+                nearest
+            );
+        }
+        let mut w = PhysicsWorld::new();
+        let b = BoxCollider {
+            center: Vec3::new(9.45, 3., 4.),
+            half: Vec3::ONE,
+            yaw: std::f32::consts::FRAC_PI_4,
+            tag: 0,
+        };
+        let first = w.add_box(b);
+        let last = w.add_box(b);
+        w.remove_box(first);
+        w.add_box(b);
+        // The inflated corner projects into the preceding grid cell.
+        let p = Vec3::new(7.6, 3., 0.);
+        assert_eq!(
+            w.raycast(p, Vec3::Z, 8., 0.35).unwrap().collider,
+            Some(last)
+        );
+        w.dynamic.push(b);
+        assert_eq!(
+            w.raycast(p, Vec3::Z, 8., 0.35).unwrap().collider,
+            Some(u32::MAX)
+        );
     }
 
     #[test]

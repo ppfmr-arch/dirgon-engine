@@ -90,7 +90,32 @@ fn fs_ui(in: UiOut) -> @location(0) vec4<f32> {
     let img = textureSampleBias(image, ui_sampler, in.uv, -0.18);
     let glyph = textureSampleLevel(atlas, ui_sampler, in.uv, 0.0).r;
     var c = in.color;
-    if (m == 0u) {
+    if (m == 5u) {
+        let d = sd_round_rect(in.local, in.params.xy, in.params.z);
+        let rim=exp(-0.33*abs(d));
+        let n=in.local/max(in.params.xy,vec2<f32>(1.0));
+        let r=ui.screen.zw*in.params.w;
+        let uv=in.clip.xy*ui.screen.zw-n*rim*r*1.6;
+        var col=textureSampleLevel(image,ui_sampler,uv,0.0).rgb*2.0;
+        for(var i=0;i<8;i++){
+            let f=f32(i);
+            let dir=vec2<f32>(cos(f*2.39996),sin(f*2.39996));
+            col+=textureSampleLevel(image,ui_sampler,uv+r*dir*sqrt((f+.5)*.148),0.0).rgb;
+        }
+        col*=.10;
+        col=col/(col+vec3<f32>(.88));
+        let rimlight=.018+.108*pow(abs(n.y*.7+n.x*.3),2.0);
+        let sheen=.017*pow(max(0.,-n.y),2.0);
+        c=vec4<f32>(mix(col,c.rgb,c.a)+vec3<f32>(.71,.89,1.)*(rim*rimlight+sheen),.96*coverage(d,0.0));
+    } else if (m == 6u){
+        let lum=max(max(img.r,img.g),img.b);
+        // The studio captures meshes against black. Keep their painted
+        // details, with a small amount of the item's rarity in the highlights.
+        let lit=img.rgb*1.34;
+        let illustrated=lit*(.72+.24*c.rgb)+c.rgb*(.019+.106*sqrt(lum));
+        let painted=select(illustrated,lit,all(c.rgb>vec3<f32>(.99)));
+        c=vec4<f32>(painted,c.a*smoothstep(.0008,.008,lum));
+    } else if (m == 0u) {
         c.a *= coverage(sd_round_rect(in.local, in.params.xy, in.params.z), in.params.w);
     } else if (m == 1u) {
         c.a *= smoothstep(0.035, 0.985, glyph);

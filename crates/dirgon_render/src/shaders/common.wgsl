@@ -17,8 +17,16 @@ struct Frame {
     env_params: vec4<f32>,      // x: env mip count, y: env texel angle, z: sky intensity, w: exposure
     screen: vec4<f32>,          // w, h, 1/w, 1/h
     sh: array<vec4<f32>, 9>,    // irradiance / PI
-    light_info: vec4<f32>,      // x: point light count
+    light_info: vec4<f32>,      // lights, reflections, ocean time, scene refraction
     lights: array<vec4<f32>, 32>, // per light: (position, range), (colour * intensity, 0)
+    wake: array<vec4<f32>, 12>, // xz, elapsed seconds, displacement
+    vessels: array<vec4<f32>, 2>, // hull centre xz and horizontal velocity in m/s
+    follow: vec4<f32>, // character screen UV, depth, active
+    weather: vec4<f32>, // safe centre XZ, radius, rain
+    surge: vec4<f32>, // crest, immersion, dry storm exposure or wave clock, flood flag
+    lightning: vec4<f32>, // XZ direction, elapsed seconds, illumination
+    facades: array<vec4<f32>,32>, // 16 min / max pairs for local reflections
+    beams: array<vec4<f32>,12>, // origin/range, axis/spread, colour
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -49,10 +57,93 @@ fn sh_irradiance(n: vec3<f32>) -> vec3<f32> {
     return max(r, vec3<f32>(0.0));
 }
 
+fn pos_hash(st:vec2<f32>)->f32{
+    let h=fract(vec3<f32>(st.xyx)*0.1031);
+    let p=h+dot(h,h.yzx+33.33);
+    return fract((p.x+p.y)*p.z);
+}
+fn pos_noise(st:vec2<f32>)->f32{
+    let i=floor(st);let u=smoothstep(vec2<f32>(0.),vec2<f32>(1.),fract(st));
+    return mix(mix(pos_hash(i),pos_hash(i+vec2<f32>(1.,0.)),u.x),mix(pos_hash(i+vec2<f32>(0.,1.)),pos_hash(i+vec2<f32>(1.,1.)),u.x),u.y)-0.5;
+}
+fn rain_at(xz:vec2<f32>) -> f32 {
+    if frame.weather.w <= 0. || frame.weather.z <= 0. { return frame.weather.w; }
+    return frame.weather.w * smoothstep(0.,1.6,length(xz-frame.weather.xy)-frame.weather.z);
+}
+
+// Intersect a finite sight line with the storm, so buildings and live optics
+// occlude the wall at precisely the same radius as the simulation.
+fn storm(color:vec3<f32>, point:vec3<f32>)->vec3<f32>{
+    let radius=frame.weather.z;
+    if radius<=0. {return color;}
+    let cam=frame.camera_pos.xyz;
+    if frame.surge.w>0. {
+        let dive=frame.surge.y;
+        if dive<=0. { return color; }
+        let d=point-cam;
+        let range=length(d);
+        let depth=clamp((frame.surge.x-point.y)*.015,0.,1.);
+        let beam=clamp(.56+.44*d.y/max(.002,range),0.,1.);
+        let light=vec3<f32>(.016,.35,.52)*beam*beam;
+        let deep=vec3<f32>(.003,.056,.161)+light*(1.-depth*.37);
+        let absorption=exp(-vec3<f32>(.185,.068,.052)*range);
+        var caustic=0.;
+        if range<28. {
+            let uv=point.xz*.23+point.y*vec2<f32>(.19,.086);
+            let phase=frame.surge.z;
+            let band=pos_noise(uv+phase*vec2<f32>(.43,.59)+pos_noise(uv*2.4-phase*.19));
+            caustic=(1.-smoothstep(0.,.066,abs(band)))*(1.-smoothstep(4.,28.,range));
+        }
+        return mix(color, mix(deep,color*(1.+.31*caustic),absorption),dive);
+    }
+    let offset=cam.xz-frame.weather.xy;
+    let gap=length(offset)-radius;
+    let edge=length(point.xz-frame.weather.xy)-radius;
+    // A segment wholly inside the safe circle cannot cross the storm wall.
+    if gap <= 0. && edge <= -1.3 {return color;}
+    let d=point-cam;
+    let a=max(dot(d.xz,d.xz),.00001);
+    let b=dot(offset,d.xz);
+    let height=dot(offset,offset)-radius*radius;
+    let disc=b*b-height*a;
+    let outside=frame.surge.z;
+    let rim=1.-smoothstep(0.,1.3,abs(edge));
+    let base=mix(color, color*vec3<f32>(.70,.52,1.04)+vec3<f32>(.077,.025,.163),outside*.76)
+        +vec3<f32>(.044,.206,.46)*rim;
+    if disc<=0. {return base;}
+    let crossing=(-b+select(sqrt(disc),-sqrt(disc),height>0.))/a;
+    if crossing<0. || crossing>1. {return base;}
+    let p=cam+d*crossing;
+    let near=1.-smoothstep(115.,480.,length(p-cam));
+    let age=frame.light_info.z;
+    // Two world projections avoid a seam at the poles or the back of the cylinder.
+    let uv=p.xz*.014+vec2<f32>(.008,-.006)*(p.y-age*3.1);
+    let fog=pos_noise(uv+vec2<f32>(age*.034,0.));
+    let bank=pos_noise(uv*2.52+fog*.81+vec2<f32>(p.y*.018-age*.086,age*.024));
+    let veil=clamp(.47+.74*fog+.68*bank,0.,1.);
+    let fade=1.-smoothstep(76.,284.,p.y-82.*fog-45.*bank);
+    // Fade the intersection at either end of the ray to avoid a full-frame flash.
+    let blend=smoothstep(0.,3.8,abs(gap))*smoothstep(0.,1.4,(1.-crossing)*sqrt(a));
+    var charge=0.;
+    if near>0. {
+        let curl=pos_noise(p.zx*.057+vec2<f32>(1.,-.63)*(p.y*.061-age*.22)+bank);
+        let streak=pos_noise(p.xz*.23+curl*vec2<f32>(.59,-.57)+p.y*.023-age*.053);
+        charge=near*smoothstep(.14,.56,streak+curl*.52)*(.25+.75*veil);
+    }
+    let plasma=mix(vec3<f32>(.26,.045,.64),vec3<f32>(.051,.55,1.35),veil);
+    let wall=base*.56+plasma*(.46+.11*veil)+vec3<f32>(.36,.91,1.83)*(charge*.68+.28*rim);
+    return mix(base,wall,fade*(.28+.57*near)*blend);
+}
+
+fn daylight() -> f32 {
+    // The lobby and portrait studios use separate lighting presets above 4.
+    return select(smoothstep(.52, .98, frame.env_params.z), 0., frame.env_params.z > 4.);
+}
+
 // Exponential height fog integrated along the camera ray.
 fn apply_fog(color: vec3<f32>, world_pos: vec3<f32>, dist_override: f32) -> vec3<f32> {
     let density = frame.fog_color.w;
-    if (density <= 0.0) { return color; }
+    if (density <= 0.0) { return storm(color,world_pos); }
     let cam = frame.camera_pos.xyz;
     let to_p = world_pos - cam;
     var dist = length(to_p);
@@ -66,8 +157,13 @@ fn apply_fog(color: vec3<f32>, world_pos: vec3<f32>, dist_override: f32) -> vec3
     let optical = density * dist * exp(-falloff * h0) * height_term;
     let f = min(1.0 - exp(-optical), frame.fog_params.z);
     let sun_amt = pow(max(dot(dir, frame.sun_dir.xyz), 0.0), 12.0) * frame.fog_params.w;
-    let fc = frame.fog_color.rgb + frame.sun_color.rgb * (sun_amt / PI);
-    return mix(color, fc, f);
+    var fc = frame.fog_color.rgb + frame.sun_color.rgb * (sun_amt / PI);
+    let day = daylight();
+    if day > 0. {
+        let backlight = max(0.,dot(dir,frame.sun_dir.xyz));
+        fc += vec3<f32>(1.73,.65,.13) * pow(backlight, 4.) * day * (1.-frame.weather.w);
+    }
+    return storm(mix(color, fc, f),world_pos);
 }
 
 fn interleaved_gradient_noise(p: vec2<f32>) -> f32 {

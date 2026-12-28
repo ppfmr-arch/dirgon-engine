@@ -21,14 +21,54 @@ pub struct GpuTexture {
     pub bytes: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Surface { Mixed, Solid, Grass, Land }
+
+// UV1.x >= 19.5 rounds to a block label which may discard individual fragments.
+fn surface(tags: &[[f32; 2]], vertex_count: usize) -> Surface {
+    if !tags.is_empty() && tags.len() == vertex_count {
+        if tags.iter().all(|v| v[0] == 3.) { return Surface::Grass; }
+        if tags.iter().all(|v| v[0] == 13.) { return Surface::Land; }
+    }
+    if tags.iter().all(|v| v[0] < 19.5) { Surface::Solid } else { Surface::Mixed }
+}
+
+#[test]
+fn surface_specialization_requires_consistent_vertex_tags() {
+    assert_eq!(surface(&[], 3), Surface::Solid);
+    assert_eq!(surface(&[[3., 0.]; 3], 3), Surface::Grass);
+    assert_eq!(surface(&[[13., 1.]; 3], 3), Surface::Land);
+    assert_eq!(surface(&[[3., 0.]; 2], 3), Surface::Solid);
+    assert_eq!(surface(&[[3., 0.], [13., 0.], [64., 1.]], 3), Surface::Mixed);
+}
+
+// One format per mesh, including all LODs. Keep offsets in indices, not bytes.
+fn compact_indices(indices: &[u32]) -> Option<Vec<u16>> {
+    indices.iter().all(|&i| i <= u16::MAX as u32)
+        .then(|| indices.iter().map(|&i| i as u16).collect())
+}
+
+#[test]
+fn short_indices_keep_the_full_triangle_list_range() {
+    assert_eq!(compact_indices(&[65_535, 3, 1]).unwrap(), [65_535, 3, 1]);
+    assert!(compact_indices(&[3, 0, 1, 65_536, 1, 2]).is_none());
+}
+
 pub struct GpuMesh {
+    pub(crate) surface: Surface,
+    /// Maximum absolute flex attribute used by wind.wgsl, or None on rigid meshes.
+    pub(crate) wind: Option<f32>,
     pub vertices: wgpu::Buffer,
     pub skin: Option<wgpu::Buffer>,
     pub indices: wgpu::Buffer,
+    pub index_format: wgpu::IndexFormat,
     pub index_count: u32,
     pub bounds: Aabb,
     /// (first index, index count, model-space error) per LOD; [0] is the full mesh.
     pub lods: Vec<(u32, u32, f32)>,
+    // Position-only indices appended to the shared GPU buffer, never used
+    // for alpha masks, skinned actors, wind or the main colour pass.
+    pub(crate) opaque_depth: Vec<(u32, u32, f32)>,
 }
 
 pub struct GpuMaterial {
@@ -36,6 +76,8 @@ pub struct GpuMaterial {
     pub buffer: wgpu::Buffer,
     pub alpha: AlphaMode,
     pub double_sided: bool,
+    pub foliage: bool,
+    pub(crate) rigid_paint: bool,
     /// Drawn again as an inverted hull (outline width > 0, opaque).
     pub outline: bool,
 }
@@ -75,6 +117,8 @@ pub struct MaterialDesc {
     pub emissive_tex: Option<TextureId>,
     pub alpha_mode: AlphaMode,
     pub double_sided: bool,
+    /// Static two-sided leaf masks with wind weights in UV1.
+    pub foliage: bool,
     pub uv_scale: [f32; 2],
     pub uv_offset: [f32; 2],
     /// See `MaterialData::toon` and the outline fields there.
@@ -95,8 +139,43 @@ pub struct MaterialDesc {
     /// on shallow slopes with a noisy transition to clear rock.
     pub snow_line: Option<f32>,
     /// Radius-dependent slope for a curved reflective plate. UV1 spans
-    /// [-1,1] across the face. Zero leaves standard PBR shading untouched.
+    /// [-1,1] across the face. A negative value selects a live sight with that magnification.
     pub lens_curvature:f32,
+}
+
+impl MaterialDesc {
+    // Painted scenery still samples its world-space detail layer. Exclude
+    // any custom shading, optical effects or UV-bound material maps.
+    fn rigid_paint(&self) -> bool {
+        self.base_color_tex.is_none() && self.metallic_roughness_tex.is_none()
+            && self.normal_tex.is_none() && self.occlusion_tex.is_none()
+            && self.emissive_tex.is_none() && self.bake_mul_tex.is_none()
+            && self.toon.is_none() && self.interior_depth == 0.0
+            && self.lens_curvature == 0.0 && self.snow_line.is_none()
+            && self.wave_speed == 0.0
+    }
+}
+
+#[test]
+fn painted_world_keeps_detail_maps_but_not_custom_shaders() {
+    let surface = MaterialDesc {
+        bake_add_tex: Some(TextureId(1)),
+        double_sided: true,
+        ..Default::default()
+    };
+    assert!(surface.rigid_paint());
+    for change in [
+        MaterialDesc { normal_tex: Some(TextureId(2)), ..surface.clone() },
+        MaterialDesc { base_color_tex: Some(TextureId(3)), ..surface.clone() },
+        MaterialDesc { bake_mul_tex: Some(TextureId(4)), ..surface.clone() },
+        MaterialDesc { snow_line: Some(0.), ..surface.clone() },
+        MaterialDesc { interior_depth: 0.5, ..surface.clone() },
+        MaterialDesc { toon: Some(Toon::default()), ..surface.clone() },
+        MaterialDesc { wave_speed: 1., ..surface.clone() },
+        MaterialDesc { lens_curvature: -1., ..surface.clone() },
+    ] {
+        assert!(!change.rigid_paint());
+    }
 }
 
 impl Default for MaterialDesc {
@@ -115,6 +194,7 @@ impl Default for MaterialDesc {
             emissive_tex: None,
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
+            foliage: false,
             uv_scale: [1.0; 2],
             uv_offset: [0.0; 2],
             toon: None,
@@ -289,6 +369,10 @@ impl Resources {
     }
 
     pub fn upload_mesh(&mut self, device: &wgpu::Device, prim: &PrimitiveData) -> MeshId {
+        self.upload_with_depth(device, prim, &[])
+    }
+
+    pub(crate) fn upload_with_depth(&mut self, device: &wgpu::Device, prim: &PrimitiveData, levels:&[dirgon_assets::lod::LodLevel]) -> MeshId {
         let verts: Vec<Vertex> = (0..prim.positions.len())
             .map(|i| Vertex {
                 position: prim.positions[i],
@@ -305,7 +389,7 @@ impl Resources {
         });
         let skin = prim.is_skinned().then(|| {
             let sk: Vec<SkinVertex> =
-                prim.joints.iter().zip(&prim.weights).map(|(j, w)| SkinVertex { joints: *j, weights: *w }).collect();
+                prim.joints.iter().zip(&prim.weights).map(|(j, w)| SkinVertex::new(*j, *w)).collect();
             self.geometry_bytes += sk.len() * std::mem::size_of::<SkinVertex>();
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("skin"),
@@ -313,19 +397,37 @@ impl Resources {
                 usage: wgpu::BufferUsages::VERTEX,
             })
         });
-        let mut all = prim.indices.clone();
+        let mut all = std::borrow::Cow::Borrowed(prim.indices.as_slice());
         let mut lods = vec![(0u32, prim.indices.len() as u32, 0.0f32)];
         for l in &prim.lods {
             lods.push((all.len() as u32, l.indices.len() as u32, l.error));
-            all.extend_from_slice(&l.indices);
+            all.to_mut().extend_from_slice(&l.indices);
         }
+        let mut opaque_depth=Vec::new();
+        if !levels.is_empty(){
+            opaque_depth.push(lods[0]);
+            for l in levels{
+                opaque_depth.push((all.len() as u32,l.indices.len() as u32,l.error));
+                all.to_mut().extend_from_slice(&l.indices);
+            }
+        }
+        let short = compact_indices(&all);
+        let (index_format, contents) = match short.as_deref() {
+            Some(data) => (wgpu::IndexFormat::Uint16, bytemuck::cast_slice(data)),
+            None => (wgpu::IndexFormat::Uint32, bytemuck::cast_slice(&all)),
+        };
         let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("indices"),
-            contents: bytemuck::cast_slice(&all),
+            contents,
             usage: wgpu::BufferUsages::INDEX,
         });
-        self.geometry_bytes += verts.len() * std::mem::size_of::<Vertex>() + all.len() * 4;
-        let mesh = GpuMesh { vertices, skin, indices, index_count: prim.indices.len() as u32, bounds: prim.aabb(), lods };
+        self.geometry_bytes += (vertices.size() + indices.size()) as usize;
+        let surface = surface(&prim.uvs1, prim.positions.len());
+        let wind = prim.uvs1.iter()
+            .filter(|v| matches!(v[0], 1. | 2. | 3.))
+            .map(|v| v[1].abs())
+            .reduce(f32::max);
+        let mesh = GpuMesh { wind, surface, vertices, skin, indices, index_format, index_count: prim.indices.len() as u32, bounds: prim.aabb(), lods, opaque_depth };
         if let Some(i) = self.free_meshes.pop() {
             self.meshes[i as usize] = mesh;
             return MeshId(i);
@@ -348,6 +450,7 @@ impl Resources {
         }
         m.index_count = 0;
         m.lods.clear();
+        m.opaque_depth.clear();
         self.free_meshes.push(id.0);
     }
 
@@ -395,7 +498,9 @@ impl Resources {
             buffer: buf,
             alpha: d.alpha_mode,
             double_sided: d.double_sided,
+            foliage: d.foliage,
             outline: has_outline(d),
+            rigid_paint: d.rigid_paint(),
         });
         self.descs.push(d.clone());
         MaterialId(self.materials.len() as u32 - 1)
@@ -404,9 +509,9 @@ impl Resources {
     /// Rewrite the uniform factors of an existing material (its textures are kept).
     pub fn update_material(&mut self, queue: &wgpu::Queue, id: MaterialId, d: &MaterialDesc) {
         let Some(m) = self.materials.get_mut(id.0 as usize) else { return };
-        queue.write_buffer(&m.buffer, 0, bytemuck::bytes_of(&material_uniform(d)));
         m.alpha = d.alpha_mode;
         m.double_sided = d.double_sided;
+        m.foliage = d.foliage;
         m.outline = has_outline(d);
         let keep = &self.descs[id.0 as usize];
         let mut nd = d.clone();
@@ -418,6 +523,8 @@ impl Resources {
         nd.outline_tex = keep.outline_tex;
         nd.bake_mul_tex = keep.bake_mul_tex;
         nd.bake_add_tex = keep.bake_add_tex;
+        m.rigid_paint = nd.rigid_paint();
+        queue.write_buffer(&m.buffer, 0, bytemuck::bytes_of(&material_uniform(&nd)));
         self.descs[id.0 as usize] = nd;
     }
 
@@ -537,6 +644,7 @@ pub fn material_desc_from_data(m: &MaterialData, tex_ids: &[TextureId]) -> Mater
         emissive_tex: t(&m.emissive_tex),
         alpha_mode: m.alpha_mode,
         double_sided: m.double_sided,
+        foliage: false,
         uv_scale,
         uv_offset,
         toon: m.toon,
@@ -552,6 +660,21 @@ fn has_outline(d: &MaterialDesc) -> bool {
     d.outline_width > 0.0 && matches!(d.alpha_mode, AlphaMode::Opaque)
 }
 
+#[test]
+fn pbr_layers_distinguish_missing_textures_from_bound_maps() {
+    let mut d = MaterialDesc::default();
+    assert_eq!(material_uniform(&d).flags[1], 0);
+    d.double_sided = true;
+    d.base_color_tex = Some(TextureId(0));
+    d.occlusion_tex = Some(TextureId(7));
+    assert_eq!(material_uniform(&d).flags[1], 1 | 2 | 16);
+    d.double_sided = false;
+    d.normal_tex = Some(TextureId(3));
+    d.emissive_tex = Some(TextureId(4));
+    d.metallic_roughness_tex = Some(TextureId(5));
+    assert_eq!(material_uniform(&d).flags[1], 2 | 4 | 8 | 16 | 32);
+}
+
 fn material_uniform(d: &MaterialDesc) -> MaterialUniform {
     let (mode, cutoff) = match d.alpha_mode {
         AlphaMode::Opaque => (0u32, 0.5),
@@ -559,13 +682,20 @@ fn material_uniform(d: &MaterialDesc) -> MaterialUniform {
         AlphaMode::Blend => (2, 0.0),
     };
     let toon = d.toon.unwrap_or_default();
+    // Match pbr.wgsl: use constants for absent textures instead of sampling the fallback tiles.
+    let layers = d.double_sided as u32
+        | (d.base_color_tex.is_some() as u32) << 1
+        | (d.metallic_roughness_tex.is_some() as u32) << 2
+        | (d.normal_tex.is_some() as u32) << 3
+        | (d.occlusion_tex.is_some() as u32) << 4
+        | (d.emissive_tex.is_some() as u32) << 5;
     MaterialUniform {
         base_color: d.base_color,
         emissive: [d.emissive[0], d.emissive[1], d.emissive[2], d.normal_scale],
         params: [d.metallic, d.roughness, d.occlusion_strength, cutoff],
         uv_transform: [d.uv_scale[0], d.uv_scale[1], d.uv_offset[0], d.uv_offset[1]],
         // z: baked light on UV1, w: the bake has an add layer.
-        flags: [mode, d.double_sided as u32, d.bake_mul_tex.is_some() as u32, d.bake_add_tex.is_some() as u32],
+        flags: [mode, layers, d.bake_mul_tex.is_some() as u32, d.bake_add_tex.is_some() as u32],
         toon: [toon.shade[0], toon.shade[1], toon.shade[2], toon.threshold],
         toon_params: [toon.softness, toon.rim, d.toon.is_some() as u32 as f32, d.interior_depth],
         motion: [d.wave_speed, d.snow_line.unwrap_or_default(), d.snow_line.is_some() as u32 as f32, d.lens_curvature],

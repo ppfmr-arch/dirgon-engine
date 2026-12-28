@@ -6,7 +6,7 @@ pub mod time;
 pub mod transform;
 
 pub use glam;
-pub use input::{Input, KeyCode, MouseButton};
+pub use input::{Input, KeyCode, MouseButton, TouchPhase, TouchEvent};
 pub use time::Time;
 pub use transform::Transform;
 

@@ -1,7 +1,15 @@
 use std::collections::HashSet;
 
 use glam::Vec2;
-pub use winit::event::MouseButton;
+pub use winit::event::{MouseButton, TouchPhase};
+
+/// Touch coordinates use the same physical pixels as the HUD.
+#[derive(Debug, Clone, Copy)]
+pub struct TouchEvent {
+    pub id: u64,
+    pub phase: TouchPhase,
+    pub position: Vec2,
+}
 pub use winit::keyboard::KeyCode;
 
 /// Polled input state. The platform layer feeds events in; game code reads it once per frame.
@@ -19,6 +27,7 @@ pub struct Input {
     scroll: f32,
     cursor: Vec2,
     text: String,
+    touches: Vec<TouchEvent>,
     pub cursor_captured: bool,
     pub window_focused: bool,
 }
@@ -61,9 +70,22 @@ impl Input {
     pub fn text_input(&self) -> &str {
         &self.text
     }
-    /// Any key or mouse button went down this frame ("press any key").
+    /// All changes since the last frame, including very short taps.
+    pub fn touches(&self) -> &[TouchEvent] {
+        &self.touches
+    }
+    pub fn on_touch(&mut self, id: u64, phase: TouchPhase, position: Vec2) {
+        self.touches.push(TouchEvent {
+            id,
+            phase,
+            position,
+        });
+    }
+    /// Any key, button or contact started this frame.
     pub fn any_pressed(&self) -> bool {
-        !self.pressed.is_empty() || !self.mouse_pressed.is_empty()
+        !self.pressed.is_empty()
+            || !self.mouse_pressed.is_empty()
+            || self.touches.iter().any(|t| t.phase == TouchPhase::Started)
     }
     /// -1..1 axis from two keys.
     pub fn axis(&self, neg: KeyCode, pos: KeyCode) -> f32 {
@@ -125,6 +147,7 @@ impl Input {
         self.mouse_delta = Vec2::ZERO;
         self.scroll = 0.0;
         self.text.clear();
+        self.touches.clear();
     }
 }
 
@@ -144,6 +167,19 @@ mod tests {
         i.on_key_repeat(KeyCode::Backspace);
         assert!(i.key_pressed_repeat(KeyCode::Backspace) && !i.key_pressed(KeyCode::Backspace));
         assert!(i.text_input().is_empty());
+    }
+
+    #[test]
+    fn touches_are_ordered_and_consumed_once() {
+        let mut input = Input::default();
+        input.on_touch(4, TouchPhase::Started, Vec2::ONE);
+        input.on_touch(9, TouchPhase::Started, Vec2::Y);
+        input.on_touch(4, TouchPhase::Ended, Vec2::X);
+        assert_eq!(input.touches()[1].id, 9);
+        assert_eq!(input.touches()[2].position, Vec2::X);
+        assert!(input.any_pressed());
+        input.end_frame();
+        assert!(input.touches().is_empty() && !input.any_pressed());
     }
 
     #[test]

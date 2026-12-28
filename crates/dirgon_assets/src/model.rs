@@ -280,7 +280,13 @@ impl ModelData {
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        load_gltf(path.as_ref())
+        let path = path.as_ref();
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::from_gltf_bytes(path, &bytes)
+    }
+
+    pub fn from_gltf_bytes(path: impl AsRef<Path>, bytes: &[u8]) -> Result<Self> {
+        load_gltf(path.as_ref(), bytes)
     }
 }
 
@@ -296,10 +302,9 @@ fn texref(info: &gltf::texture::Info, map: &HashMap<(usize, TexKind), usize>, ki
     Some(r)
 }
 
-fn load_gltf(path: &Path) -> Result<ModelData> {
+fn load_gltf(path: &Path, bytes: &[u8]) -> Result<ModelData> {
     let t0 = std::time::Instant::now();
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let gltf = gltf::Gltf::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+    let gltf = gltf::Gltf::from_slice(bytes).with_context(|| format!("parsing {}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
     let document = gltf.document;
     let buffers = gltf::import_buffers(&document, Some(base), gltf.blob).context("loading glTF buffers")?;
@@ -420,6 +425,7 @@ fn load_gltf(path: &Path) -> Result<ModelData> {
                 None => (0..n as u32).collect(),
             };
             p.uvs = reader.read_tex_coords(0).map(|t| t.into_f32().collect()).unwrap_or_else(|| vec![[0.0; 2]; n]);
+            p.uvs1 = reader.read_tex_coords(1).map(|t| t.into_f32().collect()).unwrap_or_default();
             match reader.read_normals() {
                 Some(nr) => p.normals = nr.collect(),
                 None => p.compute_normals(),

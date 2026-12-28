@@ -69,16 +69,15 @@ fn fs_bloom_down(in: FsIn) -> @location(0) vec4<f32> {
 fn fs_bloom_up(in: FsIn) -> @location(0) vec4<f32> {
     let t = params.texel.xy;
     let uv = in.uv;
-    var s = textureSampleLevel(src_tex, src_sampler, uv, 0.0).rgb * 4.0;
-    s += textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(-t.x, 0.0), 0.0).rgb * 2.0;
-    s += textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(t.x, 0.0), 0.0).rgb * 2.0;
-    s += textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(0.0, -t.y), 0.0).rgb * 2.0;
-    s += textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(0.0, t.y), 0.0).rgb * 2.0;
-    s += textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(-t.x, -t.y), 0.0).rgb;
-    s += textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(t.x, -t.y), 0.0).rgb;
-    s += textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(-t.x, t.y), 0.0).rgb;
-    s += textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(t.x, t.y), 0.0).rgb;
-    return vec4<f32>(s / 16.0, 1.0);
+    // Pair adjacent taps along each axis. Each bilinear sample carries 1/4 of the tent.
+    let phase = fract(uv * vec2<f32>(textureDimensions(src_tex)) - 0.5);
+    let lo = uv - (0.5 + 0.5 * phase) * t;
+    let hi = lo + 1.5 * t;
+    let s = textureSampleLevel(src_tex, src_sampler, lo, 0.0).rgb
+          + textureSampleLevel(src_tex, src_sampler, vec2<f32>(hi.x, lo.y), 0.0).rgb
+          + textureSampleLevel(src_tex, src_sampler, vec2<f32>(lo.x, hi.y), 0.0).rgb
+          + textureSampleLevel(src_tex, src_sampler, hi, 0.0).rgb;
+    return vec4<f32>(s * 0.25, 1.0);
 }
 
 // ACES fitted (Stephen Hill) — sRGB -> AP1-ish RRT+ODT approximation.
@@ -145,9 +144,53 @@ fn agx_punchy(val: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_tonemap(in: FsIn) -> @location(0) vec4<f32> {
-    let hdr = textureSampleLevel(src_tex, src_sampler, in.uv, 0.0).rgb;
-    let bloom = textureSampleLevel(bloom_tex, src_sampler, in.uv, 0.0).rgb;
-    var c = mix(hdr, bloom, params.tonemap.y) * params.tonemap.x * params.wb.xyz;
+    var coord=in.uv;
+    let dive=params.texel.z;
+    let clock=params.texel.w;
+    if dive>0. {
+        // Refract the resolved 3D image only. The native UI stays perfectly still.
+        let ripple=vec2<f32>(in.uv.y*24.+clock*2.6, in.uv.x*16.-clock*2.45);
+        coord+=dive*(.00197*sin(ripple)+.00086*sin(ripple.yx*2.6+ripple*.76));
+        coord=clamp(coord,vec2<f32>(.001),vec2<f32>(.999));
+    }
+    let center = textureSampleLevel(src_tex,src_sampler,coord,0.).rgb;
+    let px = 1./vec2<f32>(textureDimensions(src_tex));
+    let left = textureSampleLevel(src_tex,src_sampler,coord-vec2<f32>(px.x,0.),0.).rgb;
+    let right = textureSampleLevel(src_tex,src_sampler,coord+vec2<f32>(px.x,0.),0.).rgb;
+    let up = textureSampleLevel(src_tex,src_sampler,coord-vec2<f32>(0.,px.y),0.).rgb;
+    let down = textureSampleLevel(src_tex,src_sampler,coord+vec2<f32>(0.,px.y),0.).rgb;
+    // Sharpen shallow gradients. Suppress ringing around wires, leaves and highlights.
+    let low = min(center,min(min(left,right),min(up,down)));
+    let high = max(center,max(max(left,right),max(up,down)));
+    let contrast = luma(high-low)/(.065+luma(high+low));
+    let edge = smoothstep(.16,.61,contrast);
+    let mean = (left+right+up+down)*.25;
+    let detail = center-mean;
+    let limit = .004+center*.073;
+    let gain = mix(params.texel.x,-.138,edge);
+    var hdr = max(center+clamp(detail*gain,-limit,limit),vec3<f32>(0.));
+    // Single-sample edges: reuse the four taps above to smooth stair steps
+    // along the edge, not across it. No extra full-screen pass or history.
+    if params.texel.y > .5 {
+        let x = abs(luma(left-right));
+        let y = abs(luma(up-down));
+        let along = mix((left+right)*.5,(up+down)*.5, x / (x+y+.0001));
+        let diagonal = min(x,y) / (max(x,y)+.0001);
+        hdr = mix(hdr,clamp(along,low,high),edge*(.11+.24*diagonal));
+    }
+    if params.tonemap.y != 0.0 {
+        let bloom = textureSampleLevel(bloom_tex, src_sampler, coord, 0.0).rgb;
+        hdr = mix(hdr, bloom, params.tonemap.y);
+    }
+    if dive>0. {
+        let ray=coord.x+.36*coord.y;
+        let light=sin(17.*ray+clock*.67+sin(ray*47.-clock*.52));
+        let shafts=max(0.,.5+.5*light)*pow(1.-coord.y,2.);
+        let vignette=dot(coord-.5,coord-.5);
+        let blue=(hdr*vec3<f32>(.58,.94,1.14)+vec3<f32>(.008,.14,.19)*(.26+shafts))*(1.-.76*vignette);
+        hdr=mix(hdr,blue,dive);
+    }
+    var c = hdr * params.tonemap.x * params.wb.xyz;
     // Vibrance: lift saturation of muted colours more than of already vivid ones.
     let mx = max(c.r, max(c.g, c.b));
     let mn = min(c.r, min(c.g, c.b));
@@ -167,7 +210,7 @@ fn fs_tonemap(in: FsIn) -> @location(0) vec4<f32> {
     let d = in.uv - vec2<f32>(0.5);
     c *= 1.0 - params.tonemap.z * dot(d, d) * 1.6;
     // Dither to kill banding (output is sRGB-encoded by the swapchain).
-    let n = fract(sin(dot(in.pos.xy + params.tonemap.w, vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
-    c += vec3<f32>(n / 255.0);
+    let n = fract(52.9829189*fract(dot(in.pos.xy,vec2<f32>(.06711056,.00583715))))-.5;
+    c += n*(sqrt(max(c,vec3<f32>(0.)))*1.6+.064)/255.;
     return vec4<f32>(c, 1.0);
 }

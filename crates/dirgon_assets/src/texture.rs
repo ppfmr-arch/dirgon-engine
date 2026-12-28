@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use rayon::prelude::*;
 use std::path::Path;
 
 /// How texel values should be interpreted (drives GPU format and mip filtering).
@@ -70,7 +71,7 @@ fn srgb_to_linear_lut() -> &'static [f32; 256] {
     })
 }
 
-fn linear_to_srgb_u8(l: f32) -> u8 {
+pub fn linear_to_srgb_u8(l: f32) -> u8 {
     use std::sync::OnceLock;
     static LUT: OnceLock<Vec<u8>> = OnceLock::new();
     let lut = LUT.get_or_init(|| {
@@ -95,27 +96,28 @@ pub fn build_mips(base: Vec<u8>, width: u32, height: u32, kind: TexKind) -> Vec<
         let nh = (h / 2).max(1);
         let src = mips.last().unwrap();
         let mut dst = vec![0u8; nw * nh * 4];
-        for y in 0..nh {
+        let rows = dst.par_chunks_mut(nw * 4).with_min_len((16384 / nw).max(1));
+        rows.enumerate().for_each(|(y, row)| {
             let y0 = (y * 2).min(h - 1);
             let y1 = (y * 2 + 1).min(h - 1);
             for x in 0..nw {
                 let x0 = (x * 2).min(w - 1);
                 let x1 = (x * 2 + 1).min(w - 1);
                 let idx = [(y0 * w + x0) * 4, (y0 * w + x1) * 4, (y1 * w + x0) * 4, (y1 * w + x1) * 4];
-                let o = (y * nw + x) * 4;
+                let o = x * 4;
                 match kind {
                     TexKind::Srgb => {
                         for c in 0..3 {
                             let s: f32 = idx.iter().map(|&i| lut[src[i + c] as usize]).sum::<f32>() * 0.25;
-                            dst[o + c] = linear_to_srgb_u8(s);
+                            row[o + c] = linear_to_srgb_u8(s);
                         }
                         let a: u32 = idx.iter().map(|&i| src[i + 3] as u32).sum();
-                        dst[o + 3] = ((a + 2) / 4) as u8;
+                        row[o + 3] = ((a + 2) / 4) as u8;
                     }
                     TexKind::Linear => {
                         for c in 0..4 {
                             let s: u32 = idx.iter().map(|&i| src[i + c] as u32).sum();
-                            dst[o + c] = ((s + 2) / 4) as u8;
+                            row[o + c] = ((s + 2) / 4) as u8;
                         }
                     }
                     TexKind::Normal => {
@@ -127,16 +129,26 @@ pub fn build_mips(base: Vec<u8>, width: u32, height: u32, kind: TexKind) -> Vec<
                         }
                         let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
                         for c in 0..3 {
-                            dst[o + c] = ((n[c] / len * 0.5 + 0.5) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                            row[o + c] = ((n[c] / len * 0.5 + 0.5) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                         }
-                        dst[o + 3] = 255;
+                        row[o + 3] = 255;
                     }
                 }
             }
-        }
+        });
         mips.push(dst);
         w = nw;
         h = nh;
     }
     mips
+}
+
+#[test]
+fn mip_rows_stay_in_order() {
+    let pixels = (0..512).flat_map(|y| vec![(y / 2) as u8; 512 * 4]).collect();
+    let levels = build_mips(pixels, 512, 512, TexKind::Linear);
+    for (y, row) in levels[1].chunks_exact(256 * 4).enumerate() {
+        assert!(row.iter().all(|&v| v == y as u8));
+    }
+    assert_eq!(levels.last().unwrap(), &[128; 4]);
 }

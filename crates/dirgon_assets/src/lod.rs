@@ -16,9 +16,20 @@ pub struct LodLevel {
 /// Primitives below this triangle count keep only LOD0.
 pub const MIN_TRIANGLES_FOR_LOD: usize = 1500;
 
+/// Reorder opaque faces for the post-transform cache without changing vertex IDs or topology.
+pub fn cache_order(p: &mut PrimitiveData) {
+    p.indices = meshopt::optimize_vertex_cache(&p.indices, p.positions.len());
+}
+
 pub fn generate_lods(p: &mut PrimitiveData) {
-    let tris = p.indices.len() / 3;
-    if tris < MIN_TRIANGLES_FOR_LOD || p.is_skinned() || !p.lods.is_empty() {
+    if p.indices.len() / 3 >= MIN_TRIANGLES_FOR_LOD {
+        generate_instance_lods(p);
+    }
+}
+
+/// Frequently instanced geometry warrants LODs even for a small source mesh.
+pub fn generate_instance_lods(p: &mut PrimitiveData) {
+    if p.indices.len() <= 36 || p.is_skinned() || !p.lods.is_empty() {
         return;
     }
     let bytes: &[u8] = bytemuck::cast_slice(&p.positions);
@@ -50,4 +61,60 @@ pub fn generate_lods(p: &mut PrimitiveData) {
             break;
         }
     }
+}
+
+
+/// A rigid opaque depth pass only reads position. UV/normal/paint seams in
+/// buildings otherwise force the GPU to transform the same corner up to six
+/// times per cascade. Preserve the source mesh and lock all open borders,
+/// including shared edges of neighbouring terrain chunks.
+pub fn rigid_depth_levels(p: &PrimitiveData) -> Vec<LodLevel> {
+    if p.indices.len() < 1536 || p.is_skinned() || !p.lods.is_empty()
+        || p.uvs1.iter().any(|v| matches!(v[0], 1. | 2. | 3.)) {
+        return Vec::new();
+    }
+    let Ok(adapter)=VertexDataAdapter::new(bytemuck::cast_slice(&p.positions),12,0)
+        else{return Vec::new()};
+    let mut src=meshopt::generate_shadow_indices(&p.indices,&adapter);
+    let mut out=Vec::with_capacity(4);
+    let mut cumulative=0.;
+    let count=p.positions.len();
+    for _ in 0..4 {
+        let target=src.len()/9*3;
+        let mut err=0.;
+        let next=meshopt::simplify(&src,&adapter,target,0.85,
+            SimplifyOptions::LockBorder | SimplifyOptions::ErrorAbsolute, Some(&mut err));
+        if next.len()<12 || next.len()*5 >= src.len()*4 || !err.is_finite(){break;}
+        cumulative+=err;
+        let indices=meshopt::optimize_vertex_cache(&next,count);
+        out.push(LodLevel{indices,error:cumulative});
+        src=next;
+        if src.len()<512 {break;}
+    }
+    out
+}
+
+#[test]
+fn depth_indices_preserve_tile_edges_and_exclude_sway_and_skin(){
+    let mut p=PrimitiveData::default();
+    const N:u32=24;
+    for z in 0..N {
+        for x in 0..N {
+            let i=p.positions.len() as u32;
+            p.positions.push([x as f32,0.,z as f32]);
+            if x>0 && z>0{p.indices.extend([i-N-1,i-1,i-N,i-N,i-1,i]);}
+        }
+    }
+    let levels=rigid_depth_levels(&p);
+    assert!(!levels.is_empty() && levels[0].indices.len()<p.indices.len()/2);
+    for l in levels{
+        for i in 0..N*N{
+            if i/N==0||i/N==N-1||i%N==0||i%N==N-1{assert!(l.indices.contains(&i));}
+        }
+    }
+    p.uvs1.push([1.,0.]);
+    assert!(rigid_depth_levels(&p).is_empty());
+    p.uvs1.clear();
+    p.joints.resize(p.positions.len(),[0;4]);
+    assert!(rigid_depth_levels(&p).is_empty());
 }

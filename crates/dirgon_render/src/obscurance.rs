@@ -6,19 +6,18 @@ use wgpu::*;
 pub(super) struct Obscurance {
     gather: RenderPipeline,
     apply: RenderPipeline,
+    overlay: Option<RenderPipeline>,
     params: Buffer,
 }
 pub(super) struct Surfaces {
     raw: TextureView,
     read_depth: BindGroup,
     read_raw: BindGroup,
+    read_overlay: Option<BindGroup>,
 }
 impl Obscurance {
     pub fn new(device:&Device,msaa:u32)->Self{
-        let wgsl=include_str!("shaders/obscurance.wgsl");
-        let source=if msaa>1{wgsl.into()}else{
-            wgsl.replace("texture_depth_multisampled_2d","texture_depth_2d").into()
-        };
+        let source=crate::shaders::obscurance(msaa);
         let module=device.create_shader_module(ShaderModuleDescriptor{
             label:Some("ambient obscurance"),source:ShaderSource::Wgsl(source),
         });
@@ -37,15 +36,16 @@ impl Obscurance {
                 multiview_mask:None,cache:None,
             })
         };
-        let multiply=BlendState{
+        let compose=BlendState{
             color:BlendComponent{
-                src_factor:BlendFactor::Dst,dst_factor:BlendFactor::Zero,operation:BlendOperation::Add
+                src_factor:BlendFactor::One,dst_factor:BlendFactor::OneMinusSrcAlpha,operation:BlendOperation::Add
             },
             alpha:BlendComponent{src_factor:BlendFactor::Zero,dst_factor:BlendFactor::One,operation:BlendOperation::Add},
         };
         Self{
-            gather:pipeline("gather",TextureFormat::Rg16Float,None,1),
-            apply:pipeline("apply",HDR_FORMAT,Some(multiply),msaa),
+            gather:pipeline("gather",TextureFormat::Rgba16Float,None,1),
+            apply:pipeline("apply",HDR_FORMAT,Some(compose),1),
+            overlay:(msaa > 1).then(|| pipeline("apply",HDR_FORMAT,Some(compose),msaa)),
             params:device.create_buffer(&BufferDescriptor{
                 label:Some("obscurance params"),size:16,usage:BufferUsages::UNIFORM|BufferUsages::COPY_DST,
                 mapped_at_creation:false,
@@ -53,43 +53,55 @@ impl Obscurance {
         }
     }
 
-    pub fn surfaces(&self,device:&Device,depth:&TextureView,w:u32,h:u32)->Surfaces{
+    pub fn surfaces(&self,device:&Device,depth:&TextureView,frame:&Buffer,
+        shadows:&TextureView,sampler:&Sampler)->Surfaces{
+        let (w,h)=(depth.texture().width(),depth.texture().height());
         let raw=device.create_texture(&TextureDescriptor{
             label:Some("ambient obscurance and depth"),
             size:Extent3d{width:w.div_ceil(2),height:h.div_ceil(2),depth_or_array_layers:1},
-            mip_level_count:1,sample_count:1,dimension:TextureDimension::D2,format:TextureFormat::Rg16Float,
+            mip_level_count:1,sample_count:1,dimension:TextureDimension::D2,format:TextureFormat::Rgba16Float,
             usage:TextureUsages::TEXTURE_BINDING|TextureUsages::RENDER_ATTACHMENT,view_formats:&[],
         }).create_view(&Default::default());
         let make=|pipe:&RenderPipeline,extra:bool|{
-            let entries=[
-                BindGroupEntry{binding:0,resource:BindingResource::TextureView(depth)},
-                BindGroupEntry{binding:1,resource:self.params.as_entire_binding()},
-                BindGroupEntry{binding:2,resource:BindingResource::TextureView(&raw)},
+            let mut entries=vec![
+                BindGroupEntry{binding:0,resource:frame.as_entire_binding()},
+                BindGroupEntry{binding:7,resource:BindingResource::TextureView(depth)},
+                BindGroupEntry{binding:8,resource:self.params.as_entire_binding()},
             ];
+            if extra {
+                entries.push(BindGroupEntry{binding:9,resource:BindingResource::TextureView(&raw)});
+            } else {
+                entries.push(BindGroupEntry{binding:1,resource:BindingResource::TextureView(shadows)});
+                entries.push(BindGroupEntry{binding:2,resource:BindingResource::Sampler(sampler)});
+            }
             device.create_bind_group(&BindGroupDescriptor{
                 label:Some("ambient obscurance"),layout:&pipe.get_bind_group_layout(0),
-                entries:&entries[..if extra{3}else{2}],
+                entries:&entries,
             })
         };
         let read_depth=make(&self.gather,false);
         let read_raw=make(&self.apply,true);
-        Surfaces{raw,read_depth,read_raw}
+        let read_overlay=self.overlay.as_ref().map(|pipe|make(pipe,true));
+        Surfaces{raw,read_depth,read_raw,read_overlay}
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn render(&self,encoder:&mut CommandEncoder,queue:&Queue,s:&Surfaces,cam:&Camera,aspect:f32,
-        strength:f32,target:&TextureView,resolve:Option<&TextureView>){
+        strength:f32,target:&TextureView){
         let t=(cam.fov_y*0.5).tan();
         queue.write_buffer(&self.params,0,bytemuck::cast_slice(&[t*aspect,t,cam.near,strength]));
-        for (pipeline,bind,view,resolve_target,load) in [
-            (&self.gather,&s.read_depth,&s.raw,None,LoadOp::Clear(Color::BLACK)),
-            (&self.apply,&s.read_raw,target,resolve,LoadOp::Load),
+        let (apply,raw)=if target.texture().sample_count()>1 {
+            (self.overlay.as_ref().unwrap(),s.read_overlay.as_ref().unwrap())
+        } else { (&self.apply,&s.read_raw) };
+        for (pipeline,bind,view,load) in [
+            (&self.gather,&s.read_depth,&s.raw,LoadOp::Clear(Color::BLACK)),
+            (apply,raw,target,LoadOp::Load),
         ]{
             let mut pass=encoder.begin_render_pass(&RenderPassDescriptor{
                 label:Some("ambient obscurance"),
                 color_attachments:&[Some(RenderPassColorAttachment{
-                    view,resolve_target,depth_slice:None,
-                    ops:Operations{load,store:if resolve_target.is_some(){StoreOp::Discard}else{StoreOp::Store}},
+                    view,resolve_target:None,depth_slice:None,
+                    ops:Operations{load,store:StoreOp::Store},
                 })],
                 depth_stencil_attachment:None,
                 timestamp_writes:None,occlusion_query_set:None,multiview_mask:None,

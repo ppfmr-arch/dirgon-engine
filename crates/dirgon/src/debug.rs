@@ -81,8 +81,9 @@ impl Profiler {
 
     /// Returns a summary string when a report period elapsed.
     pub fn end_frame(&mut self) -> Option<String> {
-        self.last_frame = self.current.clone();
-        for (k, v) in std::mem::take(&mut self.current) {
+        std::mem::swap(&mut self.last_frame, &mut self.current);
+        self.current.clear();
+        for (&k, &v) in &self.last_frame {
             *self.accum.entry(k).or_default() += v;
         }
         self.frames += 1;

@@ -108,13 +108,14 @@ struct Peer {
     token: u64,
     last_recv: Instant,
     last_send: Instant,
-    rtt: f32,
+    rtt: Option<f32>,
     out_seq: u16,
     out: VecDeque<Pending>,
     unreliable: Vec<Vec<u8>>,
     in_next: u16,
     in_buf: HashMap<u16, Buffered>,
     assembling: Vec<u8>,
+    fragments: u8,
     ack_pending: bool,
 }
 
@@ -125,13 +126,14 @@ impl Peer {
             token,
             last_recv: now,
             last_send: now,
-            rtt: 0.1,
+            rtt: None,
             out_seq: 0,
             out: VecDeque::new(),
             unreliable: Vec::new(),
             in_next: 0,
             in_buf: HashMap::new(),
             assembling: Vec::new(),
+            fragments: 0,
             ack_pending: false,
         }
     }
@@ -158,7 +160,7 @@ impl Peer {
             !acked
         });
         if let Some(s) = sample {
-            self.rtt += (s - self.rtt) * 0.125;
+            self.rtt = Some(self.rtt.map_or(s, |old| old + (s - old) * 0.125));
         }
     }
 
@@ -175,12 +177,24 @@ impl Peer {
             if flags & F_FRAGMENT != 0 {
                 if frag.0 == 0 {
                     self.assembling.clear();
+                    self.fragments = frag.1;
+                }
+                if frag.0 >= frag.1 || frag.1 != self.fragments
+                    || self.assembling.len() != frag.0 as usize * FRAGMENT
+                    || (frag.0 + 1 != frag.1 && data.len() != FRAGMENT)
+                    || data.len() > FRAGMENT
+                {
+                    self.assembling.clear();
+                    self.fragments = 0;
+                    continue;
                 }
                 self.assembling.extend_from_slice(&data);
                 if frag.0 + 1 == frag.1 {
                     out.push(std::mem::take(&mut self.assembling));
                 }
             } else {
+                self.assembling.clear();
+                self.fragments = 0;
                 out.push(data);
             }
         }
@@ -199,9 +213,42 @@ enum ClientState {
     Closed,
 }
 
-/// A UDP endpoint: server or client.
+/// Bounded datagrams between a client and a gateway worker. As with UDP,
+/// overflow drops a packet instead of blocking the game or network thread.
+pub struct Relay {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+impl Relay {
+    pub fn pair() -> (Self, Self) {
+        let (a, b) = std::sync::mpsc::sync_channel(256);
+        let (c, d) = std::sync::mpsc::sync_channel(256);
+        (Self { tx: a, rx: d }, Self { tx: c, rx: b })
+    }
+
+    pub fn send(&self, data: &[u8]) {
+        if (13..=MAX_DATAGRAM).contains(&data.len()) {
+            let _ = self.tx.try_send(data.to_vec());
+        }
+    }
+
+    pub fn receive(&self) -> Option<Vec<u8>> {
+        self.rx.try_recv().ok()
+    }
+}
+
+enum Transport {
+    Udp(UdpSocket),
+    Relay(Relay),
+}
+
+// Only an internal key for the peer table. No socket is opened for a relay.
+const RELAY_PEER: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0));
+
+/// A server or client endpoint.
 pub struct Host {
-    socket: UdpSocket,
+    socket: Transport,
     cfg: NetConfig,
     role: Role,
     peers: HashMap<PeerId, Peer>,
@@ -214,7 +261,12 @@ pub struct Host {
 impl Host {
     /// Listen on `port` (all interfaces, IPv4). Port 0 picks a free one (see [`Host::local_addr`]).
     pub fn server(port: u16, cfg: NetConfig) -> io::Result<Self> {
-        let socket = UdpSocket::bind(("0.0.0.0", port))?;
+        Self::server_on(([0, 0, 0, 0], port).into(), cfg)
+    }
+
+    /// Listen on a specific interface (e.g. loopback behind a gateway).
+    pub fn server_on(addr: SocketAddr, cfg: NetConfig) -> io::Result<Self> {
+        let socket = UdpSocket::bind(addr)?;
         Self::with_socket(socket, cfg, Role::Server { accepting: true, next_id: 2 })
     }
 
@@ -233,11 +285,25 @@ impl Host {
 
     fn with_socket(socket: UdpSocket, cfg: NetConfig, role: Role) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
-        Ok(Self { socket, cfg, role, peers: HashMap::new(), by_addr: HashMap::new(), events: Vec::new(), loss_state: random_u64() | 1, buf: vec![0; 2048] })
+        Ok(Self::new(Transport::Udp(socket), cfg, role))
+    }
+
+    pub fn relayed_client(relay: Relay, cfg: NetConfig) -> Self {
+        Self::new(Transport::Relay(relay), cfg, Role::Client {
+            server: RELAY_PEER, salt: random_u64(), state: ClientState::Connecting,
+            started: Instant::now(), last_try: None, id: 0,
+        })
+    }
+
+    fn new(socket: Transport, cfg: NetConfig, role: Role) -> Self {
+        Self { socket, cfg, role, peers: HashMap::new(), by_addr: HashMap::new(), events: Vec::new(), loss_state: random_u64() | 1, buf: vec![0; 2048] }
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.socket.local_addr()
+        match &self.socket {
+            Transport::Udp(socket) => socket.local_addr(),
+            Transport::Relay(_) => Err(io::ErrorKind::Unsupported.into()),
+        }
     }
 
     pub fn is_server(&self) -> bool {
@@ -274,9 +340,9 @@ impl Host {
         self.peers.get(&peer).map(|p| p.addr)
     }
 
-    /// Smoothed round-trip time in seconds.
+    /// Smoothed round-trip time in seconds, once a non-retransmitted packet is acknowledged.
     pub fn rtt(&self, peer: PeerId) -> Option<f32> {
-        self.peers.get(&peer).map(|p| p.rtt)
+        self.peers.get(&peer).and_then(|p| p.rtt)
     }
 
     /// Queue a message; it goes out on the next [`Host::poll`]. Oversized unreliable messages
@@ -377,7 +443,11 @@ impl Host {
                 return;
             }
         }
-        if let Err(e) = self.socket.send_to(pkt, addr)
+        let socket = match &self.socket {
+            Transport::Relay(relay) => return relay.send(pkt),
+            Transport::Udp(socket) => socket,
+        };
+        if let Err(e) = socket.send_to(pkt, addr)
             && e.kind() != io::ErrorKind::WouldBlock {
                 log::debug!("net: send to {addr} failed: {e}");
             }
@@ -423,8 +493,17 @@ impl Host {
     }
 
     fn receive(&mut self, now: Instant) {
-        loop {
-            let (n, from) = match self.socket.recv_from(&mut self.buf) {
+        // Bound the work of one frame, even while another peer is continuously sending.
+        for _ in 0..512 {
+            let received = match &self.socket {
+                Transport::Udp(socket) => socket.recv_from(&mut self.buf),
+                Transport::Relay(relay) => {
+                    let Some(packet) = relay.receive() else { break };
+                    self.buf[..packet.len()].copy_from_slice(&packet);
+                    Ok((packet.len(), RELAY_PEER))
+                }
+            };
+            let (n, from) = match received {
                 Ok(v) => v,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue, // ICMP on Windows
@@ -433,7 +512,7 @@ impl Host {
                     break;
                 }
             };
-            if n < 13 {
+            if !(13..=MAX_DATAGRAM).contains(&n) {
                 continue;
             }
             let pkt = self.buf[..n].to_vec();
@@ -576,7 +655,7 @@ impl Host {
                 v
             };
             let mut cur = new_packet(&header);
-            let rto = Duration::from_secs_f32((p.rtt * 1.5 + 0.03).clamp(0.05, 1.0));
+            let rto = Duration::from_secs_f32((p.rtt.unwrap_or(0.1) * 1.5 + 0.03).clamp(0.05, 1.0));
             let window_end = p.out.front().map(|f| f.seq.wrapping_add(SEND_WINDOW));
             for m in p.out.iter_mut() {
                 if let Some(end) = window_end
@@ -733,6 +812,34 @@ impl<'a> Reader<'a> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn latency_starts_with_a_real_measurement_and_ignores_retries() {
+        let now = Instant::now();
+        let mut peer = Peer::new("127.0.0.1:1".parse().unwrap(), 0, now);
+        assert!(peer.rtt.is_none());
+        for (seq, ms) in [(0, 8), (1, 500), (2, 24)] {
+            peer.out.push_back(Pending {
+                seq, flags: F_RELIABLE, frag: (0, 1), data: vec![],
+                sent: Some(now), first_sent: Some(now), resent: seq == 1,
+            });
+            peer.on_ack(seq, 0, now + Duration::from_millis(ms));
+            let expected = if seq == 2 { 0.010 } else { 0.008 };
+            assert!((peer.rtt.unwrap() - expected).abs() < 0.00001);
+        }
+    }
+
+    #[test]
+    fn malformed_fragments_cannot_grow_or_finish_a_different_message() {
+        let mut peer = Peer::new("127.0.0.1:1".parse().unwrap(), 0, Instant::now());
+        let mut out = Vec::new();
+        for (seq, frag) in [(0, 2), (1, 3), (255, 255), (1, 2)].into_iter().enumerate() {
+            peer.on_reliable(seq as u16, F_RELIABLE | F_FRAGMENT, frag, vec![0; FRAGMENT], &mut out);
+        }
+        assert!(peer.assembling.is_empty() && out.is_empty());
+        peer.on_reliable(4, F_RELIABLE, (0, 1), vec![4], &mut out);
+        assert_eq!(out, vec![vec![4]]);
+    }
+
     fn pump(a: &mut Host, b: &mut Host, rounds: usize) -> (Vec<NetEvent>, Vec<NetEvent>) {
         let (mut ea, mut eb) = (Vec::new(), Vec::new());
         for _ in 0..rounds {
@@ -768,6 +875,9 @@ mod tests {
     #[test]
     fn reliable_survives_loss_in_order_with_fragments() {
         let (mut s, mut c) = pair(0.3);
+        // Lose the first request and accept without randomly losing every retry in the test window.
+        c.loss_state = 1;
+        s.loss_state = 5;
         let mut connected = false;
         for _ in 0..400 {
             pump(&mut s, &mut c, 1);
@@ -833,6 +943,26 @@ mod tests {
         let mut c = Host::client(&format!("127.0.0.1:{port}"), NetConfig { protocol_id: 8, ..Default::default() }).unwrap();
         let (_, ec) = pump(&mut s, &mut c, 20);
         assert!(ec.contains(&NetEvent::Disconnected(SERVER_PEER, DisconnectReason::Refused)), "{ec:?}");
+    }
+
+    #[test]
+    fn relay_connects_without_a_udp_socket_and_isolates_attempts() {
+        let (game, worker) = Relay::pair();
+        let mut client = Host::relayed_client(game, NetConfig::default());
+        assert!(client.local_addr().is_err());
+        client.poll();
+        let mut reply = worker.receive().unwrap();
+        assert_eq!(reply[4], K_CONNECT);
+        reply[4] = K_ACCEPT;
+        reply.extend_from_slice(&55u64.to_le_bytes());
+        reply.extend_from_slice(&2u32.to_le_bytes());
+        worker.send(&reply);
+        assert_eq!(client.poll(), vec![NetEvent::Connected(SERVER_PEER)]);
+        let (next, _) = Relay::pair();
+        worker.send(&reply);
+        assert!(next.receive().is_none());
+        client.close();
+        assert!(std::iter::from_fn(|| worker.receive()).any(|p| p[4] == K_DISCONNECT));
     }
 
     #[test]

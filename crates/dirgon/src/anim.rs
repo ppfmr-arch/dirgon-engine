@@ -150,6 +150,21 @@ impl Animator {
         self.joints.extend(sk.joints.iter().zip(&sk.inverse_bind).map(|(&j, ib)| self.globals[j] * *ib));
     }
 
+    /// Fast path when the IK graph supplies every skinned joint in model space.
+    /// Supplemental skin transforms are already relative to bind pose.
+    pub fn pose_skin(&mut self, nodes: &[(usize, Mat4)], supplemental: &[Mat4]) {
+        let sk = &self.skeleton;
+        debug_assert_eq!(nodes.len(), sk.joints.len());
+        self.globals.resize(sk.parents.len(), Mat4::IDENTITY);
+        for &(node, matrix) in nodes {
+            self.globals[node] = matrix;
+        }
+        self.joints.clear();
+        self.joints.reserve(nodes.len() + supplemental.len());
+        self.joints.extend(sk.joints.iter().zip(&sk.inverse_bind).map(|(&j, ib)| self.globals[j] * *ib));
+        self.joints.extend_from_slice(supplemental);
+    }
+
     pub fn find_bone(&self, name: &str) -> Option<usize> {
         self.skeleton.find(name)
     }
