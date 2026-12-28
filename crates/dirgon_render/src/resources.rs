@@ -15,6 +15,7 @@ pub struct MaterialId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ModelId(pub u32);
 
+#[derive(Clone)]
 pub struct GpuTexture {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
@@ -71,6 +72,7 @@ pub struct GpuMesh {
     pub(crate) opaque_depth: Vec<(u32, u32, f32)>,
 }
 
+#[derive(Clone)]
 pub struct GpuMaterial {
     pub bind_group: wgpu::BindGroup,
     pub buffer: wgpu::Buffer,
@@ -229,6 +231,9 @@ pub struct Resources {
     /// Freed slots, reused by the next upload (streaming).
     pub free_meshes: Vec<u32>,
     pub free_models: Vec<u32>,
+    pub(super) free_textures: Vec<u32>,
+    pub(super) free_materials: Vec<u32>,
+    pub(super) group: Option<crate::UploadGroup>,
     /// Larger textures drop their top mip levels on upload (VRAM budget).
     pub max_texture_size: u32,
     /// Bytes written through the queue since the last flush (staging memory in flight).
@@ -278,6 +283,26 @@ pub fn material_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
+fn insert_slot<T>(store: &mut Vec<T>, free: &mut Vec<u32>, value: T) -> u32 {
+    if let Some(i) = free.pop() {
+        store[i as usize] = value;
+        i
+    } else {
+        let i = store.len() as u32;
+        store.push(value);
+        i
+    }
+}
+
+#[test]
+fn retiring_one_slot_does_not_renumber_its_neighbours() {
+    let mut slots = vec![0, 1, 2];
+    let mut free = vec![1];
+    assert_eq!(insert_slot(&mut slots, &mut free, 4), 1);
+    assert_eq!(insert_slot(&mut slots, &mut free, 5), 3);
+    assert_eq!(slots, [0, 4, 2, 5]);
+}
+
 impl Resources {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let material_layout = material_layout(device);
@@ -308,6 +333,9 @@ impl Resources {
             geometry_bytes: 0,
             free_meshes: Vec::new(),
             free_models: Vec::new(),
+            free_textures: Vec::new(),
+            free_materials: Vec::new(),
+            group: None,
             max_texture_size: 2048,
             pending_upload: 0,
         };
@@ -364,8 +392,9 @@ impl Resources {
             queue.submit(std::iter::empty());
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
         }
-        self.textures.push(GpuTexture { texture, view, bytes });
-        TextureId(self.textures.len() as u32 - 1)
+        let id = TextureId(insert_slot(&mut self.textures, &mut self.free_textures, GpuTexture { texture, view, bytes }));
+        if let Some(g) = &mut self.group { g.textures.push(id); }
+        id
     }
 
     pub fn upload_mesh(&mut self, device: &wgpu::Device, prim: &PrimitiveData) -> MeshId {
@@ -428,12 +457,9 @@ impl Resources {
             .map(|v| v[1].abs())
             .reduce(f32::max);
         let mesh = GpuMesh { wind, surface, vertices, skin, indices, index_format, index_count: prim.indices.len() as u32, bounds: prim.aabb(), lods, opaque_depth };
-        if let Some(i) = self.free_meshes.pop() {
-            self.meshes[i as usize] = mesh;
-            return MeshId(i);
-        }
-        self.meshes.push(mesh);
-        MeshId(self.meshes.len() as u32 - 1)
+        let id = MeshId(insert_slot(&mut self.meshes, &mut self.free_meshes, mesh));
+        if let Some(g) = &mut self.group { g.geometry.meshes.push(id); }
+        id
     }
 
     /// Release a mesh's GPU buffers; the slot is reused by a later upload.
@@ -457,7 +483,7 @@ impl Resources {
     /// Forget a model (its parts); the slot is reused by a later `add_model`.
     pub fn free_model(&mut self, id: ModelId) {
         if let Some(m) = self.models.get_mut(id.0 as usize) {
-            if m.parts.is_empty() {
+            if m.parts.is_empty() && self.free_models.contains(&id.0) {
                 return;
             }
             m.parts.clear();
@@ -493,7 +519,7 @@ impl Resources {
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(view(d.bake_add_tex, self.white_srgb)) },
             ],
         });
-        self.materials.push(GpuMaterial {
+        let material = GpuMaterial {
             bind_group,
             buffer: buf,
             alpha: d.alpha_mode,
@@ -501,9 +527,15 @@ impl Resources {
             foliage: d.foliage,
             outline: has_outline(d),
             rigid_paint: d.rigid_paint(),
-        });
-        self.descs.push(d.clone());
-        MaterialId(self.materials.len() as u32 - 1)
+        };
+        let id = MaterialId(insert_slot(&mut self.materials, &mut self.free_materials, material));
+        if id.0 as usize == self.descs.len() {
+            self.descs.push(d.clone());
+        } else {
+            self.descs[id.0 as usize] = d.clone();
+        }
+        if let Some(g) = &mut self.group { g.materials.push(id); }
+        id
     }
 
     /// Rewrite the uniform factors of an existing material (its textures are kept).
@@ -529,12 +561,9 @@ impl Resources {
     }
 
     pub fn add_model(&mut self, model: GpuModel) -> ModelId {
-        if let Some(i) = self.free_models.pop() {
-            self.models[i as usize] = model;
-            return ModelId(i);
-        }
-        self.models.push(model);
-        ModelId(self.models.len() as u32 - 1)
+        let id = ModelId(insert_slot(&mut self.models, &mut self.free_models, model));
+        if let Some(g) = &mut self.group { g.geometry.models.push(id); }
+        id
     }
 
     /// Uploads every texture, material and primitive of a glTF model and flattens its node tree.

@@ -443,6 +443,7 @@ impl UiRenderer {
 
     pub fn forget_scene(&mut self) {self.image_groups.remove(&u32::MAX);}
     pub(super) fn forget_snapshot(&mut self) {self.image_groups.remove(&crate::SNAPSHOT.0);}
+    pub(super) fn forget_texture(&mut self, id: TextureId) {self.image_groups.remove(&id.0);}
     pub fn font_count(&self) -> usize {
         self.atlas.fonts.len()
     }

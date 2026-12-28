@@ -5,6 +5,8 @@ mod ident;
 pub use ident::Ident;
 mod obscurance;
 mod resolution;
+mod uploads;
+pub use uploads::UploadGroup;
 mod optic;
 mod visibility;
 mod height;
@@ -1224,6 +1226,7 @@ impl Renderer {
     /// Start recording meshes/models created through `upload_mesh` / `create_model`
     /// (streaming groups); `end_tracking` returns them for a later `free_group`.
     pub fn begin_tracking(&mut self) {
+        assert!(self.res.group.is_none(), "cannot nest tracking in an upload group");
         self.tracking = Some(TrackedResources::default());
     }
     pub fn end_tracking(&mut self) -> TrackedResources {
