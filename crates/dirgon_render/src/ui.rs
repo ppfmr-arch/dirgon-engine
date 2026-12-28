@@ -42,6 +42,7 @@ pub enum UiCmd {
     /// Ring segment from angle `a0` to `a1` (radians, 0 = up, clockwise), round caps.
     Arc { center: Vec2, radius: f32, thickness: f32, a0: f32, a1: f32, color: [f32; 4] },
     Image { tex: TextureId, corners: [Vec2; 4], uvs: [Vec2; 4], color: [f32; 4], clip: Option<(Vec2, Vec2, f32)> },
+    ImageTriangle { tex: TextureId, points: [Vec2; 3], uvs: [Vec2; 3], colors: [[f32; 4]; 3], repeat: bool },
     Star { center: Vec2, radius: f32, color: [f32; 4], border: f32 },
     Tri { pts: [Vec2; 3], color: [f32; 4] },
     /// Anti-aliased segment with round caps.
@@ -106,6 +107,11 @@ impl UiFrame {
     }
     pub fn image(&mut self, tex: TextureId, corners: [Vec2; 4], uvs: [Vec2; 4], color: [f32; 4], clip: Option<(Vec2, Vec2, f32)>) {
         self.cmds.push(UiCmd::Image { tex, corners, uvs, color, clip });
+    }
+    /// Textured mesh triangle. Interpolates tint and opacity per vertex.
+    /// Set repeat for wrapping UVs on both axes, otherwise the sampler clamps.
+    pub fn image_triangle(&mut self, tex: TextureId, points: [Vec2; 3], uvs: [Vec2; 3], colors: [[f32; 4]; 3], repeat: bool) {
+        self.cmds.push(UiCmd::ImageTriangle { tex, points, uvs, colors, repeat });
     }
     pub fn star(&mut self, center: Vec2, radius: f32, color: [f32; 4], border: f32) {
         self.cmds.push(UiCmd::Star { center, radius, color, border });
@@ -319,11 +325,10 @@ pub struct UiRenderer {
     glyph_run: Vec<Glyph>,
     globals: wgpu::Buffer,
     screen_size: Option<(u32, u32)>,
-    group0: wgpu::BindGroup,
+    group0: [wgpu::BindGroup; 2],
     image_layout: wgpu::BindGroupLayout,
     image_groups: HashMap<u32, wgpu::BindGroup>,
     white_group: wgpu::BindGroup,
-    sampler: wgpu::Sampler,
     /// Indexed by `UiBlend`.
     pipelines_surface: [wgpu::RenderPipeline; 3],
     pipelines_capture: [wgpu::RenderPipeline; 3],
@@ -331,7 +336,7 @@ pub struct UiRenderer {
     ibuf: wgpu::Buffer,
     vcap: usize,
     verts: Vec<UiVertex>,
-    draws: Vec<(Option<TextureId>, UiBlend, u32, u32)>,
+    draws: Vec<(Option<TextureId>, UiBlend, bool, u32, u32)>,
     blend: UiBlend,
 }
 
@@ -369,24 +374,26 @@ impl UiRenderer {
             view_formats: &[],
         });
         let atlas_view = atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("ui"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
         let globals = device.create_buffer(&wgpu::BufferDescriptor { label: Some("ui globals"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let group0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ui globals"),
-            layout: &layout0,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
-            ],
+        let group0 = [wgpu::AddressMode::ClampToEdge, wgpu::AddressMode::Repeat].map(|mode| {
+            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("ui"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                address_mode_u: mode,
+                address_mode_v: mode,
+                ..Default::default()
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ui globals"),
+                layout: &layout0,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+                ],
+            })
         });
         let white_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ui white"),
@@ -429,7 +436,6 @@ impl UiRenderer {
             image_layout,
             image_groups: HashMap::new(),
             white_group,
-            sampler,
             pipelines_surface: BLENDS.map(|b| pipeline(surface_format, b)),
             pipelines_capture: BLENDS.map(|b| pipeline(capture_format, b)),
             vbuf,
@@ -468,18 +474,18 @@ impl UiRenderer {
     }
 
     fn push_quad(&mut self, image: Option<TextureId>, corners: [Vec2; 4], uvs: [Vec2; 4], locals: [Vec2; 4], color: [f32; 4], params: [f32; 4], mode: f32) {
-        self.push_quad_colors(image, corners, uvs, locals, [color; 4], params, mode);
+        self.push_quad_colors(image, corners, uvs, locals, [color; 4], params, mode, false);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push_quad_colors(&mut self, image: Option<TextureId>, corners: [Vec2; 4], uvs: [Vec2; 4], locals: [Vec2; 4], colors: [[f32; 4]; 4], params: [f32; 4], mode: f32) {
+    fn push_quad_colors(&mut self, image: Option<TextureId>, corners: [Vec2; 4], uvs: [Vec2; 4], locals: [Vec2; 4], colors: [[f32; 4]; 4], params: [f32; 4], mode: f32, repeat: bool) {
         let v = |i: usize| UiVertex { pos: corners[i].to_array(), uv: uvs[i].to_array(), local: locals[i].to_array(), color: colors[i], params, mode, _pad: 0.0 };
         let start = self.verts.len() as u32 / 4 * 6;
         self.verts.extend_from_slice(&[v(0), v(1), v(2), v(3)]);
         let blend = self.blend;
         match self.draws.last_mut() {
-            Some((img, b, _, count)) if *img == image && *b == blend => *count += 6,
-            _ => self.draws.push((image, blend, start, 6)),
+            Some((img, b, r, _, count)) if *img == image && *b == blend && *r == repeat => *count += 6,
+            _ => self.draws.push((image, blend, repeat, start, 6)),
         }
     }
 
@@ -520,7 +526,7 @@ impl UiRenderer {
                     let c = *min + half;
                     let corners = [a, Vec2::new(b.x, a.y), b, Vec2::new(a.x, b.y)];
                     let locals = corners.map(|p| p - c);
-                    self.push_quad_colors(None, corners, [Vec2::ZERO; 4], locals, *colors, [half.x, half.y, radius.min(half.x.min(half.y)), 0.0], 0.0);
+                    self.push_quad_colors(None, corners, [Vec2::ZERO; 4], locals, *colors, [half.x, half.y, radius.min(half.x.min(half.y)), 0.0], 0.0, false);
                 }
                 UiCmd::Soft { min, size, radius, color, feather } => {
                     let pad = *feather + 1.0;
@@ -564,6 +570,11 @@ impl UiRenderer {
                     let locals = [Vec2::new(-hx, -hy), Vec2::new(hx, -hy), Vec2::new(hx, hy), Vec2::new(-hx, hy)];
                     let corners = locals.map(|l| c + dir * l.x + nrm * l.y);
                     self.push_quad(None, corners, [Vec2::ZERO; 4], locals, *color, [len * 0.5 + r, r, r, 0.0], 0.0);
+                }
+                UiCmd::ImageTriangle { tex, points, uvs, colors, repeat } => {
+                    let ids = [0, 1, 2, 2];
+                    self.push_quad_colors(Some(*tex), ids.map(|i| points[i]), ids.map(|i| uvs[i]),
+                        [Vec2::ZERO; 4], ids.map(|i| colors[i]), [0.; 4], 2., *repeat);
                 }
                 UiCmd::Image { tex, corners, uvs, color, clip } => {
                     let (locals, params) = match clip {
@@ -675,7 +686,6 @@ impl UiRenderer {
                 self.image_groups.insert(t.0, bg);
             }
         }
-        let _ = &self.sampler;
         for (view, capture) in views {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ui"),
@@ -691,11 +701,15 @@ impl UiRenderer {
                 multiview_mask: None,
             });
             let pipelines = if *capture { &self.pipelines_capture } else { &self.pipelines_surface };
-            pass.set_bind_group(0, &self.group0, &[]);
             pass.set_vertex_buffer(0, self.vbuf.slice(..));
             pass.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
             let mut bound = None;
-            for (img, blend, start, count) in &self.draws {
+            let mut wrapping = None;
+            for (img, blend, repeat, start, count) in &self.draws {
+                if wrapping != Some(*repeat) {
+                    pass.set_bind_group(0, &self.group0[*repeat as usize], &[]);
+                    wrapping = Some(*repeat);
+                }
                 if bound != Some(*blend) {
                     pass.set_pipeline(&pipelines[*blend as usize]);
                     bound = Some(*blend);
